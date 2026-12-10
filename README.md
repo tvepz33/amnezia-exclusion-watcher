@@ -6,6 +6,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/tvepz33/amnezia-exclusion-watcher?label=Release&color=2DD4BF)](https://github.com/tvepz33/amnezia-exclusion-watcher/releases/latest)
 
+**🇷🇺 Русский** | [🇬🇧 English](README.en.md)
+
+> Portable Windows system-tray utility that automates app split tunneling exclusions in AmneziaVPN.
+
 Лёгкая портативная утилита для Windows в виде одного `.exe` файла, которая автоматизирует раздельное туннелирование приложений в **AmneziaVPN**.
 
 ---
