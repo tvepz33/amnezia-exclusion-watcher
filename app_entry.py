@@ -23,6 +23,7 @@ from amnezia_registry import DEFAULT_AMNEZIA_EXE, read_except_apps, update_excep
 from autostart import is_autostart_enabled, set_autostart
 from i18n import detect_system_language, normalize_lang, t
 from ping_tester import PingServer
+from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, normalize_theme
 from scanner import (
     Candidate,
     discover_amnezia_exe,
@@ -142,6 +143,7 @@ def build_default_config() -> dict:
     """Сгенерировать портативную конфигурацию по умолчанию для текущего ПК."""
     return {
         "language": detect_system_language(),
+        "theme": DEFAULT_THEME,
         "poll_interval_seconds": 3600,
         "auto_remove_deleted": True,
         "restart_on_auto_remove": False,
@@ -159,6 +161,42 @@ def build_default_config() -> dict:
 def get_config_language(cfg: dict) -> str:
     """Вернуть активный язык интерфейса из конфига ('ru' или 'en')."""
     return normalize_lang(cfg.get("language"))
+
+
+def get_config_theme(cfg: dict) -> str:
+    """Вернуть активную тему интерфейса из конфига."""
+    return normalize_theme(cfg.get("theme"))
+
+
+def build_theme_submenu(
+    get_current_theme: Callable[[], str],
+    on_select_theme: Callable[[str], None],
+) -> pystray.Menu:
+    """Собрать подменю выбора темы с корректными сигнатурами для pystray."""
+
+    def _make_action(theme_key: str) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
+        def _action(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            on_select_theme(theme_key)
+
+        return _action
+
+    def _make_checked(theme_key: str) -> Callable[[pystray.MenuItem], bool]:
+        def _checked(_item: pystray.MenuItem) -> bool:
+            return get_current_theme() == theme_key
+
+        return _checked
+
+    return pystray.Menu(
+        *[
+            pystray.MenuItem(
+                THEME_DISPLAY_NAMES[key],
+                _make_action(key),
+                checked=_make_checked(key),
+                radio=True,
+            )
+            for key in SUPPORTED_THEMES
+        ]
+    )
 
 
 def save_config(cfg: dict) -> None:
@@ -290,8 +328,9 @@ def _handle_candidates(
     parent: object | None = None,
 ) -> None:
     lang = get_config_language(cfg)
+    theme = get_config_theme(cfg)
     action, selected, unselected, restart_flag = ask_user_confirmation(
-        candidates, lang=lang, parent=parent  # type: ignore[arg-type]
+        candidates, lang=lang, parent=parent, theme=theme  # type: ignore[arg-type]
     )
     logger.info(
         "Выбор пользователя: action=%s, selected=%d, unselected=%d, restart=%s",
@@ -581,12 +620,16 @@ def _apply_vpn_apps_update(
 def _open_vpn_apps_manager(
     logger: logging.Logger,
     override_lang: str | None = None,
+    override_theme: str | None = None,
 ) -> None:
     """Открыть окно управления приложениями через VPN и синхронизировать AmneziaVPN."""
     cfg = ensure_config(logger)
     if override_lang:
         cfg["language"] = normalize_lang(override_lang)
+    if override_theme:
+        cfg["theme"] = normalize_theme(override_theme)
     lang = get_config_language(cfg)
+    theme = get_config_theme(cfg)
 
     current_exes = [
         str(e).lower()
@@ -596,7 +639,7 @@ def _open_vpn_apps_manager(
     current_keywords = [str(k).lower() for k in cfg.get("protected_keywords", [])]
 
     saved, new_exes, new_keywords, sync_amnezia = manage_vpn_apps_dialog(
-        current_exes, current_keywords, lang=lang
+        current_exes, current_keywords, lang=lang, theme=theme
     )
     if not saved:
         return
@@ -610,12 +653,16 @@ def _open_vpn_apps_manager(
 def _open_ping_tester(
     logger: logging.Logger,
     override_lang: str | None = None,
+    override_theme: str | None = None,
 ) -> None:
     """Открыть окно тестирования пинга серверов."""
     cfg = ensure_config(logger)
     if override_lang:
         cfg["language"] = normalize_lang(override_lang)
+    if override_theme:
+        cfg["theme"] = normalize_theme(override_theme)
     lang = get_config_language(cfg)
+    theme = get_config_theme(cfg)
 
     servers: list[PingServer] = []
     for raw in cfg.get("ping_servers", []):
@@ -630,11 +677,12 @@ def _open_ping_tester(
         save_config(latest_cfg)
         logger.info("Сохранено серверов для пинга: %d", len(updated))
 
-    ping_tester_dialog(servers, _save_servers, lang=lang)
+    ping_tester_dialog(servers, _save_servers, lang=lang, theme=theme)
 
 
 def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> None:
     current_lang = [get_config_language(cfg)]
+    current_theme = [get_config_theme(cfg)]
     mutex = acquire_single_instance_mutex()
     if mutex is None:
         logger.info("Экземпляр AmneziaExclusionWatcher уже запущен, выход.")
@@ -655,6 +703,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 autostart_default=True,
                 initial_scan_default=len(existing_apps) < 5,
                 initial_lang=current_lang[0],
+                theme=current_theme[0],
             )
             if not confirmed:
                 logger.info("Пользователь отменил мастер первого запуска.")
@@ -697,6 +746,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             kws = [str(k).lower() for k in cur_cfg.get("protected_keywords", [])]
             return {
                 "lang": current_lang[0],
+                "theme": current_theme[0],
                 "bypass_count": len(read_except_apps()),
                 "vpn_exes": exes,
                 "vpn_keywords": kws,
@@ -719,6 +769,18 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             if tray_holder["icon"] is not None:
                 tray_holder["icon"].update_menu()
 
+        def _sync_theme(new_theme: str, from_window: bool) -> None:
+            norm = normalize_theme(new_theme)
+            current_theme[0] = norm
+            latest_cfg = ensure_config(logger)
+            latest_cfg["theme"] = norm
+            save_config(latest_cfg)
+            logger.info("Тема оформления переключена на: %s", norm)
+            if not from_window:
+                window.set_theme(norm, notify_callback=False)
+            if tray_holder["icon"] is not None:
+                tray_holder["icon"].update_menu()
+
         def _save_ping_servers_cb(updated: list[PingServer]) -> None:
             latest_cfg = ensure_config(logger)
             latest_cfg["ping_servers"] = [s.to_dict() for s in updated]
@@ -737,9 +799,22 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             latest_cfg["auto_remove_deleted"] = bool(auto_remove)
             latest_cfg["restart_on_auto_remove"] = bool(restart_on_auto_remove)
             latest_cfg["language"] = normalize_lang(lang_val)
+            latest_cfg["theme"] = current_theme[0]
             save_config(latest_cfg)
             set_autostart(bool(autostart_val))
             current_lang[0] = latest_cfg["language"]
+            if tray_holder["icon"] is not None:
+                tray_holder["icon"].update_menu()
+
+        def _sync_theme(new_theme: str, from_window: bool) -> None:
+            norm = normalize_theme(new_theme)
+            current_theme[0] = norm
+            latest_cfg = ensure_config(logger)
+            latest_cfg["theme"] = norm
+            save_config(latest_cfg)
+            logger.info("Тема оформления переключена на: %s", norm)
+            if not from_window:
+                window.set_theme(norm, notify_callback=False)
             if tray_holder["icon"] is not None:
                 tray_holder["icon"].update_menu()
             wake_event.set()
@@ -774,6 +849,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         window = MainAppWindow(
             get_snapshot=_build_snapshot,
             on_change_language=lambda lang_val: _sync_language(lang_val, from_window=True),
+            on_change_theme=lambda theme_val: _sync_theme(theme_val, from_window=True),
             on_save_vpn_apps=lambda exes, kws, sync: _apply_vpn_apps_update(
                 exes, kws, sync, logger, override_lang=current_lang[0]
             ),
@@ -924,6 +1000,9 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         def _set_language(new_lang: str) -> None:
             ui_queue.put(lambda: _sync_language(new_lang, from_window=False))
 
+        def _set_theme(new_theme: str) -> None:
+            ui_queue.put(lambda th=new_theme: _sync_theme(th, from_window=False))
+
         def _on_exit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             _quit_all()
 
@@ -941,6 +1020,8 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 radio=True,
             ),
         )
+
+        theme_submenu = build_theme_submenu(lambda: current_theme[0], _set_theme)
 
         menu = pystray.Menu(
             pystray.MenuItem(
@@ -978,6 +1059,10 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             pystray.MenuItem(
                 lambda _i: t("tray_language", current_lang[0]),
                 language_submenu,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_theme", current_lang[0]),
+                theme_submenu,
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
@@ -1059,12 +1144,20 @@ def main() -> None:
         default=None,
         help="Переопределить язык интерфейса (ru или en)",
     )
+    parser.add_argument(
+        "--theme",
+        choices=list(SUPPORTED_THEMES),
+        default=None,
+        help="Переопределить тему интерфейса (amnezia, cyber, fluent)",
+    )
     args = parser.parse_args()
 
     logger = setup_logging()
     cfg = ensure_config(logger)
     if args.lang:
         cfg["language"] = args.lang
+    if args.theme:
+        cfg["theme"] = args.theme
 
     if args.init_baseline:
         init_baseline(cfg, logger)
@@ -1073,10 +1166,10 @@ def main() -> None:
         run_scan_once(cfg, logger)
         return
     if args.vpn_apps:
-        _open_vpn_apps_manager(logger, override_lang=args.lang)
+        _open_vpn_apps_manager(logger, override_lang=args.lang, override_theme=args.theme)
         return
     if args.ping:
-        _open_ping_tester(logger, override_lang=args.lang)
+        _open_ping_tester(logger, override_lang=args.lang, override_theme=args.theme)
         return
     run_tray_app(cfg, logger, background_mode=args.background)
 

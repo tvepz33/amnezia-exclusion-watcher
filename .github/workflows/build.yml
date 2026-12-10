@@ -33,7 +33,7 @@ jobs:
 
       - name: Build single executable
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name AmneziaExclusionWatcher --icon assets\app_icon.ico --add-data "assets\app_icon.ico;assets" --hidden-import pystray._win32 app_entry.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name AmneziaExclusionWatcher --icon assets\app_icon.ico --add-data "assets\app_icon.ico;assets" --hidden-import pystray._win32 --collect-all customtkinter app_entry.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4

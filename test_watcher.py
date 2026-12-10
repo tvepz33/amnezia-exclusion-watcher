@@ -16,6 +16,7 @@ from unittest import mock
 import amnezia_registry
 import autostart
 import i18n
+from app_entry import build_theme_submenu
 from amnezia_registry import decode_except_apps, encode_except_apps, read_except_apps
 from ping_tester import (
     PingServer,
@@ -25,6 +26,7 @@ from ping_tester import (
     parse_server_input,
     tcp_ping,
 )
+from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, get_theme, normalize_theme
 from ui import MainAppWindow
 from scanner import (
     discover_default_watch_dirs,
@@ -504,10 +506,35 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertIsNotNone(icmp_min)
         self.assertEqual(icmp_loss, 0)
 
+    def test_themes_definitions(self) -> None:
+        self.assertEqual(SUPPORTED_THEMES, ("amnezia", "cyber", "fluent"))
+        for key in SUPPORTED_THEMES:
+            pal = get_theme(key)
+            self.assertEqual(pal.key, key)
+            self.assertEqual(pal.name, THEME_DISPLAY_NAMES[key])
+            self.assertIn(pal.appearance_mode, ("dark", "light"))
+            self.assertEqual(len(pal.kpi_stripes), 3)
+        self.assertEqual(get_theme("fluent").appearance_mode, "light")
+        self.assertEqual(normalize_theme("Windows 11 Fluent"), "fluent")
+        self.assertEqual(normalize_theme("unknown-theme"), DEFAULT_THEME)
+
+    def test_build_theme_submenu_pystray_signatures(self) -> None:
+        picked: list[str] = []
+        menu = build_theme_submenu(lambda: "cyber", lambda th: picked.append(th))
+        items = list(menu.items)
+        self.assertEqual(len(items), 3)
+        checked_states = [item.checked for item in items]
+        self.assertEqual(checked_states, [False, True, False])
+        for item in items:
+            item(None)  # type: ignore[arg-type]
+        self.assertEqual(picked, ["amnezia", "cyber", "fluent"])
+
     def test_main_window_instantiation_and_tab_switching(self) -> None:
         lang_changes: list[str] = []
+        theme_changes: list[str] = []
         snapshot = {
             "lang": "ru",
+            "theme": "cyber",
             "bypass_count": 42,
             "vpn_exes": ["chrome.exe", "telegram.exe", "discord.exe"],
             "vpn_keywords": ["spotify"],
@@ -520,6 +547,7 @@ class TestAmneziaWatcher(unittest.TestCase):
         win = MainAppWindow(
             get_snapshot=lambda: snapshot,
             on_change_language=lambda l: lang_changes.append(l),
+            on_change_theme=lambda th: theme_changes.append(th),
             on_save_vpn_apps=lambda _e, _k, _s: "saved",
             on_save_ping_servers=lambda _s: None,
             on_save_settings=lambda *_args: None,
@@ -531,19 +559,24 @@ class TestAmneziaWatcher(unittest.TestCase):
             start_hidden=True,
         )
         try:
-            self.assertEqual(len(win.notebook.tabs()), 4)
+            self.assertEqual(win.tab_count(), 4)
             for idx in range(4):
                 win.select_tab(idx)
-                self.assertEqual(win.notebook.index(win.notebook.select()), idx)
+                self.assertEqual(win.active_tab_index, idx)
+
+            for theme_key in ("amnezia", "fluent", "cyber"):
+                win.set_theme(theme_key, notify_callback=True)
+                self.assertEqual(win.theme_key, theme_key)
+            self.assertEqual(theme_changes, ["amnezia", "fluent", "cyber"])
 
             win.set_language("en", notify_callback=True)
             self.assertEqual(win.lang, "en")
-            self.assertEqual(win.notebook.tab(0, "text"), "Home")
+            self.assertEqual(win.get_tab_title(0), "Home")
             self.assertEqual(lang_changes[-1], "en")
 
             win.set_language("ru", notify_callback=False)
             self.assertEqual(win.lang, "ru")
-            self.assertEqual(win.notebook.tab(0, "text"), "Главная")
+            self.assertEqual(win.get_tab_title(0), "Главная")
 
             win.refresh_stats()
         finally:
