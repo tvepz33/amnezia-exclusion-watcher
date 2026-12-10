@@ -13,6 +13,7 @@ from unittest import mock
 
 import amnezia_registry
 import autostart
+import i18n
 from amnezia_registry import decode_except_apps, encode_except_apps, read_except_apps
 from scanner import (
     discover_default_watch_dirs,
@@ -407,6 +408,24 @@ class TestAmneziaWatcher(unittest.TestCase):
                 r"c:\users\test\appdata\roaming\spotify\spotify.exe",
             ],
         )
+
+    def test_i18n_translation_parity(self) -> None:
+        ru_keys = set(i18n.TRANSLATIONS["ru"].keys())
+        en_keys = set(i18n.TRANSLATIONS["en"].keys())
+        self.assertEqual(ru_keys, en_keys)
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            for key, val in i18n.TRANSLATIONS[lang].items():
+                self.assertTrue(isinstance(val, str) and val.strip(), f"Empty translation: {lang}.{key}")
+            self.assertIn("5", i18n.t("confirm_header", lang, count=5))
+            self.assertIn("2", i18n.t("applied_summary_msg", lang, added=2, removed=1, total=10))
+            self.assertIn("firefox", i18n.t("info_duplicate_msg", lang, item="firefox"))
+
+    def test_i18n_normalize_and_detect(self) -> None:
+        self.assertEqual(i18n.normalize_lang("RU"), "ru")
+        self.assertEqual(i18n.normalize_lang("en"), "en")
+        self.assertEqual(i18n.normalize_lang(" En "), "en")
+        self.assertIn(i18n.detect_system_language(), ("ru", "en"))
+        self.assertIn(i18n.normalize_lang(None), ("ru", "en"))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import pystray
 
 from amnezia_registry import DEFAULT_AMNEZIA_EXE, read_except_apps, update_except_apps
 from autostart import is_autostart_enabled, set_autostart
+from i18n import detect_system_language, normalize_lang, t
 from scanner import (
     Candidate,
     discover_amnezia_exe,
@@ -137,6 +138,7 @@ def release_mutex(handle: int | None) -> None:
 def build_default_config() -> dict:
     """Сгенерировать портативную конфигурацию по умолчанию для текущего ПК."""
     return {
+        "language": detect_system_language(),
         "poll_interval_seconds": 3600,
         "auto_remove_deleted": True,
         "restart_on_auto_remove": False,
@@ -148,6 +150,11 @@ def build_default_config() -> dict:
         "protected_path_substrings": list(DEFAULT_PROTECTED_PATH_SUBSTRINGS),
         "noise_regex": DEFAULT_NOISE_REGEX,
     }
+
+
+def get_config_language(cfg: dict) -> str:
+    """Вернуть активный язык интерфейса из конфига ('ru' или 'en')."""
+    return normalize_lang(cfg.get("language"))
 
 
 def save_config(cfg: dict) -> None:
@@ -277,7 +284,8 @@ def _handle_candidates(
     deferred_until: dict[str, float] | None = None,
     notify_on_apply: bool = False,
 ) -> None:
-    action, selected, unselected, restart_flag = ask_user_confirmation(candidates)
+    lang = get_config_language(cfg)
+    action, selected, unselected, restart_flag = ask_user_confirmation(candidates, lang=lang)
     logger.info(
         "Выбор пользователя: action=%s, selected=%d, unselected=%d, restart=%s",
         action,
@@ -305,10 +313,8 @@ def _handle_candidates(
             )
             if notify_on_apply:
                 show_info(
-                    "AmneziaVPN",
-                    f"Добавлено приложений в исключения: {added}\n"
-                    f"Удалено устаревших путей: {removed}\n"
-                    f"Всего в списке: {total}",
+                    t("app_title", lang),
+                    t("applied_summary_msg", lang, added=added, removed=removed, total=total),
                 )
         for c in selected:
             known_exes.add(c.path)
@@ -327,6 +333,7 @@ def _handle_candidates(
 
 
 def run_scan_once(cfg: dict, logger: logging.Logger) -> None:
+    lang = get_config_language(cfg)
     if not STATE_PATH.is_file():
         known_exes, ignored_exes = init_baseline(cfg, logger)
     else:
@@ -344,15 +351,14 @@ def run_scan_once(cfg: dict, logger: logging.Logger) -> None:
     if not candidates:
         if removed_paths:
             show_info(
-                "AmneziaVPN Watcher",
-                f"Автоматически удалено несуществующих программ из исключений: {len(removed_paths)}\n"
-                "Новых или обновлённых приложений не найдено.",
+                t("app_title", lang),
+                t("scan_cleaned_only_msg", lang, removed=len(removed_paths)),
             )
         else:
             logger.info("Ручное сканирование: новых, обновлённых или удалённых приложений не найдено")
             show_info(
-                "AmneziaVPN Watcher",
-                "Новых, обновлённых или удалённых приложений не найдено.",
+                t("app_title", lang),
+                t("scan_none_msg", lang),
             )
         return
 
@@ -464,6 +470,7 @@ def _run_initial_games_scan(
     logger: logging.Logger,
     show_empty_msg: bool,
 ) -> None:
+    lang = get_config_language(cfg)
     noise_re = re.compile(cfg["noise_regex"])
     existing_apps = read_except_apps()
     candidates = scan_initial_games_and_launchers(
@@ -477,8 +484,8 @@ def _run_initial_games_scan(
         logger.info("Поиск установленных игр и лаунчеров: новых кандидатов не найдено")
         if show_empty_msg:
             show_info(
-                "AmneziaVPN Watcher",
-                "Все обнаруженные игры и лаунчеры уже добавлены в исключения AmneziaVPN.",
+                t("app_title", lang),
+                t("initial_scan_empty_msg", lang),
             )
         return
 
@@ -494,9 +501,16 @@ def _run_initial_games_scan(
     )
 
 
-def _open_vpn_apps_manager(logger: logging.Logger) -> None:
+def _open_vpn_apps_manager(
+    logger: logging.Logger,
+    override_lang: str | None = None,
+) -> None:
     """Открыть окно управления приложениями через VPN и синхронизировать AmneziaVPN."""
     cfg = ensure_config(logger)
+    if override_lang:
+        cfg["language"] = normalize_lang(override_lang)
+    lang = get_config_language(cfg)
+
     current_exes = [
         str(e).lower()
         for e in cfg.get("protected_exe_names", [])
@@ -505,7 +519,7 @@ def _open_vpn_apps_manager(logger: logging.Logger) -> None:
     current_keywords = [str(k).lower() for k in cfg.get("protected_keywords", [])]
 
     saved, new_exes, new_keywords, sync_amnezia = manage_vpn_apps_dialog(
-        current_exes, current_keywords
+        current_exes, current_keywords, lang=lang
     )
     if not saved:
         return
@@ -559,23 +573,23 @@ def _open_vpn_apps_manager(logger: logging.Logger) -> None:
                 ", ".join(to_remove),
             )
             show_info(
-                "AmneziaVPN Watcher",
-                f"Список сохранён.\nУбрано из обхода AmneziaVPN: {removed_count} "
-                f"(теперь идут через VPN).\nВсего в списке обхода: {total}.",
+                t("app_title", lang),
+                t("vpn_apps_saved_synced_msg", lang, removed=removed_count, total=total),
             )
             return
 
-    show_info("AmneziaVPN Watcher", "Список приложений через VPN сохранён.")
+    show_info(t("app_title", lang), t("vpn_apps_saved_msg", lang))
 
 
 def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> None:
+    current_lang = [get_config_language(cfg)]
     mutex = acquire_single_instance_mutex()
     if mutex is None:
         logger.info("Экземпляр AmneziaExclusionWatcher уже запущен, выход.")
         if not background_mode:
             show_info(
-                "AmneziaVPN Exclusion Watcher",
-                "Программа уже запущена — значок находится в системном трее возле часов.",
+                t("tray_tooltip", current_lang[0]),
+                t("already_running_msg", current_lang[0]),
             )
         return
 
@@ -585,15 +599,24 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
         if first_run and not background_mode:
             existing_apps = read_except_apps()
-            confirmed, enable_auto, run_init_games = ask_first_run_setup(
+            confirmed, enable_auto, run_init_games, chosen_lang = ask_first_run_setup(
                 autostart_default=True,
                 initial_scan_default=len(existing_apps) < 5,
+                initial_lang=current_lang[0],
             )
             if not confirmed:
                 logger.info("Пользователь отменил мастер первого запуска.")
                 return
+            current_lang[0] = chosen_lang
+            cfg["language"] = chosen_lang
+            save_config(cfg)
             set_autostart(enable_auto)
-            logger.info("Первый запуск: автозапуск=%s, поиск игр=%s", enable_auto, run_init_games)
+            logger.info(
+                "Первый запуск: язык=%s, автозапуск=%s, поиск игр=%s",
+                chosen_lang,
+                enable_auto,
+                run_init_games,
+            )
             known_exes, ignored_exes = init_baseline(cfg, logger)
             if run_init_games:
                 _run_initial_games_scan(cfg, known_exes, ignored_exes, logger, show_empty_msg=True)
@@ -614,6 +637,8 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         def _perform_cycle(is_manual: bool, is_initial_games: bool) -> None:
             try:
                 cur_cfg = ensure_config(logger)
+                cur_cfg["language"] = current_lang[0]
+                cur_lang = current_lang[0]
                 with state_lock:
                     if is_initial_games:
                         done = threading.Event()
@@ -672,14 +697,17 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                             try:
                                 if removed_paths:
                                     show_info(
-                                        "AmneziaVPN Watcher",
-                                        "Автоматически удалено несуществующих программ из исключений: "
-                                        f"{len(removed_paths)}\nНовых или обновлённых приложений не найдено.",
+                                        t("app_title", cur_lang),
+                                        t(
+                                            "scan_cleaned_only_msg",
+                                            cur_lang,
+                                            removed=len(removed_paths),
+                                        ),
                                     )
                                 else:
                                     show_info(
-                                        "AmneziaVPN Watcher",
-                                        "Новых, обновлённых или удалённых приложений не найдено.",
+                                        t("app_title", cur_lang),
+                                        t("scan_none_msg", cur_lang),
                                     )
                             finally:
                                 done.set()
@@ -712,7 +740,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 wake_event.clear()
 
         def _on_manage_vpn_apps(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            ui_queue.put(lambda: _open_vpn_apps_manager(logger))
+            ui_queue.put(lambda: _open_vpn_apps_manager(logger, override_lang=current_lang[0]))
 
         def _on_scan_now(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             with flag_lock:
@@ -729,6 +757,15 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             set_autostart(new_state)
             logger.info("Автозапуск с Windows переключён: %s", new_state)
 
+        def _set_language(new_lang: str) -> None:
+            norm = normalize_lang(new_lang)
+            current_lang[0] = norm
+            latest_cfg = ensure_config(logger)
+            latest_cfg["language"] = norm
+            save_config(latest_cfg)
+            logger.info("Язык интерфейса переключён на: %s", norm)
+            tray_icon.update_menu()
+
         def _on_open_config(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             ensure_config(logger)
             os.startfile(str(CONFIG_PATH))
@@ -742,20 +779,58 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             wake_event.set()
             icon.stop()
 
-        menu = pystray.Menu(
-            pystray.MenuItem("Приложения через VPN...", _on_manage_vpn_apps, default=True),
-            pystray.MenuItem("Проверить сейчас", _on_scan_now),
-            pystray.MenuItem("Найти установленные игры и лаунчеры", _on_scan_initial),
+        language_submenu = pystray.Menu(
             pystray.MenuItem(
-                "Автозапуск с Windows",
+                "Русский",
+                lambda _i, _m: _set_language("ru"),
+                checked=lambda _i: current_lang[0] == "ru",
+                radio=True,
+            ),
+            pystray.MenuItem(
+                "English",
+                lambda _i, _m: _set_language("en"),
+                checked=lambda _i: current_lang[0] == "en",
+                radio=True,
+            ),
+        )
+
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                lambda _i: t("tray_vpn_apps", current_lang[0]),
+                _on_manage_vpn_apps,
+                default=True,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_scan_now", current_lang[0]),
+                _on_scan_now,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_scan_initial", current_lang[0]),
+                _on_scan_initial,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_autostart", current_lang[0]),
                 _on_toggle_autostart,
                 checked=lambda _item: is_autostart_enabled(),
             ),
+            pystray.MenuItem(
+                lambda _i: t("tray_language", current_lang[0]),
+                language_submenu,
+            ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Открыть настройки (config.json)", _on_open_config),
-            pystray.MenuItem("Открыть папку с логами", _on_open_folder),
+            pystray.MenuItem(
+                lambda _i: t("tray_open_config", current_lang[0]),
+                _on_open_config,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_open_folder", current_lang[0]),
+                _on_open_folder,
+            ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Выход", _on_exit),
+            pystray.MenuItem(
+                lambda _i: t("tray_exit", current_lang[0]),
+                _on_exit,
+            ),
         )
 
         tray_icon = pystray.Icon(
@@ -812,10 +887,18 @@ def main() -> None:
         action="store_true",
         help="Открыть окно управления приложениями, работающими через VPN",
     )
+    parser.add_argument(
+        "--lang",
+        choices=["ru", "en"],
+        default=None,
+        help="Переопределить язык интерфейса (ru или en)",
+    )
     args = parser.parse_args()
 
     logger = setup_logging()
     cfg = ensure_config(logger)
+    if args.lang:
+        cfg["language"] = args.lang
 
     if args.init_baseline:
         init_baseline(cfg, logger)
@@ -824,7 +907,7 @@ def main() -> None:
         run_scan_once(cfg, logger)
         return
     if args.vpn_apps:
-        _open_vpn_apps_manager(logger)
+        _open_vpn_apps_manager(logger, override_lang=args.lang)
         return
     run_tray_app(cfg, logger, background_mode=args.background)
 

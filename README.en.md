@@ -23,6 +23,7 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 - **Automatic cleanup:** removes uninstalled/deleted apps from both AmneziaVPN's `ExceptApps` list and the local state cache (with safeguards against temporarily unmounted/offline drives).
 - **Convenient "Apps via VPN..." dialog:** type any app name (e.g. `spotify`, `firefox`, `opera`) or pick an `.exe` file to keep it routed through VPN (just like Chrome, Telegram, and Discord) and optionally strip matching entries already in AmneziaVPN's bypass list.
 - **Zero-config portability:** on first launch, automatically locates `AmneziaVPN.exe`, all Steam libraries (via Registry & `libraryfolders.vdf`), Epic Games installs, `Program Files`, `AppData\Local\Programs`, and other standard directories.
+- **Bilingual UI (Russian / English):** auto-detects Windows UI language on first run; switch anytime in the first-run wizard or via the tray **Язык / Language** submenu.
 - **Safe by design:** writes a JSON backup (`backups\except_apps_backup.json`) before modifying `HKCU\Software\AmneziaVPN.ORG\AmneziaVPN\Conf\ExceptApps` and filters out installers, crash reporters, and redistributables (`unins*`, `vcredist*`, `crash*`, `updater*`, etc.).
 
 ---
@@ -41,13 +42,14 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 
 | Menu Item | Action |
 | :--- | :--- |
-| **Приложения через VPN...** *(double-click)* | Opens the dialog for apps that must always route through VPN (accepts app names or `.exe` files, with automatic removal of existing bypass matches). |
-| **Проверить сейчас** | Immediately scans watched folders for new, updated, or deleted executables. |
-| **Найти установленные игры и лаунчеры** | Targeted scan for existing games and launchers (Steam, Epic, EA, Ubisoft, Battle.net, Riot, etc.). |
-| **Автозапуск с Windows** | Toggles Windows startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
-| **Открыть настройки (`config.json`)** | Opens `config.json` in your default editor. |
-| **Открыть папку с логами** | Opens the application data directory. |
-| **Выход** | Gracefully stops the background watcher. |
+| **Apps via VPN...** *(double-click)* | Opens the dialog for apps that must always route through VPN (accepts app names or `.exe` files, with automatic removal of existing bypass matches). |
+| **Check Now** | Immediately scans watched folders for new, updated, or deleted executables. |
+| **Find Installed Games & Launchers** | Targeted scan for existing games and launchers (Steam, Epic, EA, Ubisoft, Battle.net, Riot, etc.). |
+| **Start with Windows** | Toggles Windows startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
+| **Язык / Language** | Switches UI language on the fly (`Русский` / `English`). |
+| **Open Settings (`config.json`)** | Opens `config.json` in your default editor. |
+| **Open Logs Folder** | Opens the application data directory. |
+| **Exit** | Gracefully stops the background watcher. |
 
 ---
 
@@ -57,6 +59,7 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 - When running from source (`pythonw app_entry.py`), files are stored next to the script.
 
 Key `config.json` options:
+- `language` — UI language (`"ru"` or `"en"`, auto-detected on first run).
 - `poll_interval_seconds` — background check interval in seconds (default: `3600` — once per hour).
 - `auto_remove_deleted` — automatically remove deleted executables from AmneziaVPN's bypass list (`true` / `false`).
 - `restart_on_auto_remove` — restart `AmneziaVPN.exe` immediately after silent cleanup (default: `false`, so an active VPN tunnel is not interrupted unexpectedly).
@@ -67,6 +70,7 @@ Key `config.json` options:
 Command-line flags:
 - `--background` — start silently in the system tray without the first-run wizard (used by autostart).
 - `--vpn-apps` — open the "Apps via VPN..." dialog directly.
+- `--lang ru|en` — override the UI language for that launch.
 - `--scan-now` — run a single manual scan and exit.
 - `--init-baseline` — create the initial executable snapshot without prompts and exit.
 

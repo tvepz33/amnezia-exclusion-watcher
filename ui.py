@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from i18n import normalize_lang, t
 from scanner import Candidate, parse_protected_input
 
 
 def ask_user_confirmation(
     candidates: list[Candidate],
+    lang: str = "ru",
 ) -> tuple[str, list[Candidate], list[Candidate], bool]:
     """Показать окно выбора кандидатов и вернуть (действие, выбранные, невыбранные, перезапуск)."""
+    lang = normalize_lang(lang)
     result: dict[str, object] = {
         "action": "defer",
         "selected": [],
@@ -21,17 +23,14 @@ def ask_user_confirmation(
     }
 
     root = tk.Tk()
-    root.title("AmneziaVPN — обнаружены новые/обновлённые приложения")
+    root.title(t("confirm_title", lang))
     root.geometry("760x480")
     root.minsize(640, 380)
     root.attributes("-topmost", True)
 
     header = ttk.Label(
         root,
-        text=(
-            f"Найдено приложений: {len(candidates)}. "
-            "Отметьте, какие из них нужно добавить в исключения AmneziaVPN (работа напрямую, без VPN):"
-        ),
+        text=t("confirm_header", lang, count=len(candidates)),
         wraplength=720,
         padding=(12, 12, 12, 6),
     )
@@ -68,16 +67,16 @@ def ask_user_confirmation(
         var = tk.BooleanVar(value=True)
         vars_and_candidates.append((var, cand))
 
-        tag = "[Обновлено]" if cand.kind == "updated" else "[Новое]"
+        tag = t("tag_updated", lang) if cand.kind == "updated" else t("tag_new", lang)
         row = ttk.Frame(inner_frame, padding=(6, 4))
         row.pack(fill=tk.X, anchor="w")
 
         cb = ttk.Checkbutton(row, text=f"{tag} {cand.name}", variable=var)
         cb.pack(anchor="w")
 
-        detail_text = f"   Путь: {cand.path}"
+        detail_text = t("detail_path", lang, path=cand.path)
         if cand.replaces_path:
-            detail_text += f"\n   Заменит старый путь: {cand.replaces_path}"
+            detail_text += t("detail_replaces", lang, old_path=cand.replaces_path)
         detail = ttk.Label(row, text=detail_text, foreground="#555555")
         detail.pack(anchor="w")
 
@@ -87,7 +86,7 @@ def ask_user_confirmation(
     restart_var = tk.BooleanVar(value=True)
     restart_cb = ttk.Checkbutton(
         options_frame,
-        text="Перезапустить AmneziaVPN для применения изменений",
+        text=t("confirm_restart_cb", lang),
         variable=restart_var,
     )
     restart_cb.pack(side=tk.LEFT)
@@ -96,10 +95,10 @@ def ask_user_confirmation(
         for var, _ in vars_and_candidates:
             var.set(value)
 
-    ttk.Button(options_frame, text="Снять все", command=lambda: _set_all(False)).pack(
+    ttk.Button(options_frame, text=t("btn_deselect_all", lang), command=lambda: _set_all(False)).pack(
         side=tk.RIGHT, padx=(4, 0)
     )
-    ttk.Button(options_frame, text="Выбрать все", command=lambda: _set_all(True)).pack(
+    ttk.Button(options_frame, text=t("btn_select_all", lang), command=lambda: _set_all(True)).pack(
         side=tk.RIGHT
     )
 
@@ -129,13 +128,13 @@ def ask_user_confirmation(
         result["restart"] = False
         root.destroy()
 
-    ttk.Button(btn_frame, text="Добавить выбранные", command=_apply).pack(
+    ttk.Button(btn_frame, text=t("btn_add_selected", lang), command=_apply).pack(
         side=tk.LEFT, padx=(0, 6)
     )
-    ttk.Button(btn_frame, text="Больше не спрашивать", command=_ignore_all).pack(
+    ttk.Button(btn_frame, text=t("btn_ignore_all", lang), command=_ignore_all).pack(
         side=tk.LEFT, padx=(0, 6)
     )
-    ttk.Button(btn_frame, text="Отложить", command=_defer).pack(side=tk.RIGHT)
+    ttk.Button(btn_frame, text=t("btn_defer", lang), command=_defer).pack(side=tk.RIGHT)
 
     root.protocol("WM_DELETE_WINDOW", _defer)
     root.lift()
@@ -162,30 +161,32 @@ def show_info(title: str, message: str) -> None:
 def ask_first_run_setup(
     autostart_default: bool = True,
     initial_scan_default: bool = True,
-) -> tuple[bool, bool, bool]:
-    """Показать приветственное окно при первом запуске и вернуть (подтверждено, автозапуск, поиск_игр)."""
-    result: dict[str, bool] = {
+    initial_lang: str | None = None,
+) -> tuple[bool, bool, bool, str]:
+    """Показать приветственное окно при первом запуске и вернуть (подтверждено, автозапуск, поиск_игр, язык)."""
+    start_lang = normalize_lang(initial_lang)
+    result: dict[str, object] = {
         "confirmed": False,
         "autostart": autostart_default,
         "initial_scan": initial_scan_default,
+        "lang": start_lang,
     }
 
     root = tk.Tk()
-    root.title("AmneziaVPN Exclusion Watcher — первый запуск")
-    root.geometry("560x310")
+    root.geometry("580x350")
     root.resizable(False, False)
     root.attributes("-topmost", True)
 
+    lang_var = tk.StringVar(value=start_lang)
+    lang_frame = ttk.Frame(root, padding=(16, 12, 16, 0))
+    lang_frame.pack(fill=tk.X)
+    lang_label = ttk.Label(lang_frame, text=t("first_run_lang_label", start_lang))
+    lang_label.pack(side=tk.LEFT, padx=(0, 10))
+
     desc = ttk.Label(
         root,
-        text=(
-            "Программа работает в системном трее (возле часов), проверяет новые и обновлённые "
-            "приложения раз в час и автоматически убирает удалённые программы из исключений AmneziaVPN.\n\n"
-            "Google Chrome, Telegram и Discord всегда остаются за VPN. "
-            "Добавить другие приложения (по названию или .exe) можно через меню трея «Приложения через VPN...»."
-        ),
-        wraplength=520,
-        padding=(16, 16, 16, 10),
+        wraplength=540,
+        padding=(16, 10, 16, 10),
     )
     desc.pack(fill=tk.X)
 
@@ -193,46 +194,75 @@ def ask_first_run_setup(
     opts.pack(fill=tk.X)
 
     autostart_var = tk.BooleanVar(value=autostart_default)
-    ttk.Checkbutton(
-        opts,
-        text="Включить автозапуск вместе с Windows",
-        variable=autostart_var,
-    ).pack(anchor="w", pady=(0, 6))
+    autostart_cb = ttk.Checkbutton(opts, variable=autostart_var)
+    autostart_cb.pack(anchor="w", pady=(0, 6))
 
     initial_scan_var = tk.BooleanVar(value=initial_scan_default)
-    ttk.Checkbutton(
-        opts,
-        text="Найти уже установленные игры и лаунчеры и предложить добавить их сейчас",
-        variable=initial_scan_var,
-    ).pack(anchor="w")
+    initial_scan_cb = ttk.Checkbutton(opts, variable=initial_scan_var)
+    initial_scan_cb.pack(anchor="w")
 
     btns = ttk.Frame(root, padding=(16, 12, 16, 16))
     btns.pack(fill=tk.X, side=tk.BOTTOM)
+
+    def _apply_language() -> None:
+        cur = normalize_lang(lang_var.get())
+        root.title(t("first_run_title", cur))
+        lang_label.configure(text=t("first_run_lang_label", cur))
+        desc.configure(text=t("first_run_desc", cur))
+        autostart_cb.configure(text=t("first_run_autostart", cur))
+        initial_scan_cb.configure(text=t("first_run_initial_scan", cur))
+        start_btn.configure(text=t("first_run_start_btn", cur))
+
+    ttk.Radiobutton(
+        lang_frame,
+        text="Русский",
+        value="ru",
+        variable=lang_var,
+        command=_apply_language,
+    ).pack(side=tk.LEFT, padx=(0, 10))
+    ttk.Radiobutton(
+        lang_frame,
+        text="English",
+        value="en",
+        variable=lang_var,
+        command=_apply_language,
+    ).pack(side=tk.LEFT)
 
     def _start() -> None:
         result["confirmed"] = True
         result["autostart"] = bool(autostart_var.get())
         result["initial_scan"] = bool(initial_scan_var.get())
+        result["lang"] = normalize_lang(lang_var.get())
         root.destroy()
 
     def _cancel() -> None:
         result["confirmed"] = False
         root.destroy()
 
-    ttk.Button(btns, text="Начать работу", command=_start).pack(side=tk.RIGHT)
+    start_btn = ttk.Button(btns, command=_start)
+    start_btn.pack(side=tk.RIGHT)
+    _apply_language()
+
     root.protocol("WM_DELETE_WINDOW", _cancel)
     root.lift()
     root.focus_force()
     root.mainloop()
 
-    return result["confirmed"], result["autostart"], result["initial_scan"]
+    return (
+        bool(result["confirmed"]),
+        bool(result["autostart"]),
+        bool(result["initial_scan"]),
+        str(result["lang"]),
+    )
 
 
 def manage_vpn_apps_dialog(
     exe_names: list[str],
     keywords: list[str],
+    lang: str = "ru",
 ) -> tuple[bool, list[str], list[str], bool]:
     """Окно управления приложениями, которые должны работать через VPN (как Telegram/Discord)."""
+    lang = normalize_lang(lang)
     entries: list[tuple[str, str]] = []
     for exe in sorted({e.strip().lower() for e in exe_names if e.strip()}):
         entries.append(("exe", exe))
@@ -247,17 +277,14 @@ def manage_vpn_apps_dialog(
     }
 
     root = tk.Tk()
-    root.title("AmneziaVPN — приложения, работающие через VPN")
+    root.title(t("vpn_apps_title", lang))
     root.geometry("620x480")
     root.minsize(540, 400)
     root.attributes("-topmost", True)
 
     header = ttk.Label(
         root,
-        text=(
-            "Эти программы всегда работают ЧЕРЕЗ VPN (как Chrome, Telegram и Discord) "
-            "и никогда не добавляются в список обхода AmneziaVPN."
-        ),
+        text=t("vpn_apps_header", lang),
         wraplength=590,
         padding=(12, 12, 12, 6),
     )
@@ -272,7 +299,7 @@ def manage_vpn_apps_dialog(
 
     hint = ttk.Label(
         root,
-        text="Можно ввести название программы (например: spotify, firefox, opera) или файл .exe (например: firefox.exe)",
+        text=t("vpn_apps_hint", lang),
         foreground="#555555",
         wraplength=590,
         padding=(12, 0, 12, 6),
@@ -291,22 +318,22 @@ def manage_vpn_apps_dialog(
     def _refresh_listbox() -> None:
         listbox.delete(0, tk.END)
         for kind, val in entries:
-            label = "[файл .exe]" if kind == "exe" else "[название программы]"
+            label = t("badge_exe", lang) if kind == "exe" else t("badge_keyword", lang)
             listbox.insert(tk.END, f"{val}  {label}")
 
     def _add_raw(raw_text: str) -> None:
         parsed = parse_protected_input(raw_text)
         if parsed is None:
             messagebox.showwarning(
-                "Некорректный ввод",
-                "Введите название программы (минимум 2 символа) или выберите .exe файл.",
+                t("warn_invalid_title", lang),
+                t("warn_invalid_msg", lang),
                 parent=root,
             )
             return
         if parsed in entries:
             messagebox.showinfo(
-                "Уже в списке",
-                f"«{parsed[1]}» уже добавлено в список приложений через VPN.",
+                t("info_duplicate_title", lang),
+                t("info_duplicate_msg", lang, item=parsed[1]),
                 parent=root,
             )
             entry_var.set("")
@@ -323,8 +350,11 @@ def manage_vpn_apps_dialog(
     def _on_browse_exe() -> None:
         file_path = filedialog.askopenfilename(
             parent=root,
-            title="Выберите исполняемый файл (.exe)",
-            filetypes=[("Исполняемые файлы", "*.exe"), ("Все файлы", "*.*")],
+            title=t("browse_exe_title", lang),
+            filetypes=[
+                (t("browse_filter_exe", lang), "*.exe"),
+                (t("browse_filter_all", lang), "*.*"),
+            ],
         )
         if file_path:
             _add_raw(file_path)
@@ -337,8 +367,12 @@ def manage_vpn_apps_dialog(
             entries.pop(idx)
         _refresh_listbox()
 
-    ttk.Button(input_frame, text="Добавить", command=_on_add_clicked).pack(side=tk.LEFT, padx=(0, 4))
-    ttk.Button(input_frame, text="Выбрать .exe...", command=_on_browse_exe).pack(side=tk.LEFT)
+    ttk.Button(input_frame, text=t("btn_add", lang), command=_on_add_clicked).pack(
+        side=tk.LEFT, padx=(0, 4)
+    )
+    ttk.Button(input_frame, text=t("btn_browse_exe", lang), command=_on_browse_exe).pack(
+        side=tk.LEFT
+    )
 
     input_entry.bind("<Return>", lambda _e: _on_add_clicked())
     listbox.bind("<Delete>", lambda _e: _on_remove_selected())
@@ -350,7 +384,7 @@ def manage_vpn_apps_dialog(
     sync_var = tk.BooleanVar(value=True)
     ttk.Checkbutton(
         opts_frame,
-        text="Убрать совпадения из списка обхода AmneziaVPN (если были добавлены ранее) и перезапустить AmneziaVPN",
+        text=t("vpn_apps_sync_cb", lang),
         variable=sync_var,
     ).pack(anchor="w")
 
@@ -368,9 +402,11 @@ def manage_vpn_apps_dialog(
         result["saved"] = False
         root.destroy()
 
-    ttk.Button(btn_frame, text="Удалить выбранное", command=_on_remove_selected).pack(side=tk.LEFT)
-    ttk.Button(btn_frame, text="Отмена", command=_cancel).pack(side=tk.RIGHT)
-    ttk.Button(btn_frame, text="Сохранить", command=_save).pack(side=tk.RIGHT, padx=(0, 6))
+    ttk.Button(btn_frame, text=t("btn_remove_selected", lang), command=_on_remove_selected).pack(
+        side=tk.LEFT
+    )
+    ttk.Button(btn_frame, text=t("btn_cancel", lang), command=_cancel).pack(side=tk.RIGHT)
+    ttk.Button(btn_frame, text=t("btn_save", lang), command=_save).pack(side=tk.RIGHT, padx=(0, 6))
 
     root.protocol("WM_DELETE_WINDOW", _cancel)
     root.lift()
