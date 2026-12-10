@@ -36,6 +36,7 @@ from scanner import (
     scan_initial_games_and_launchers,
 )
 from ui import (
+    MainAppWindow,
     ask_first_run_setup,
     ask_user_confirmation,
     manage_vpn_apps_dialog,
@@ -286,9 +287,12 @@ def _handle_candidates(
     logger: logging.Logger,
     deferred_until: dict[str, float] | None = None,
     notify_on_apply: bool = False,
+    parent: object | None = None,
 ) -> None:
     lang = get_config_language(cfg)
-    action, selected, unselected, restart_flag = ask_user_confirmation(candidates, lang=lang)
+    action, selected, unselected, restart_flag = ask_user_confirmation(
+        candidates, lang=lang, parent=parent  # type: ignore[arg-type]
+    )
     logger.info(
         "Выбор пользователя: action=%s, selected=%d, unselected=%d, restart=%s",
         action,
@@ -318,6 +322,7 @@ def _handle_candidates(
                 show_info(
                     t("app_title", lang),
                     t("applied_summary_msg", lang, added=added, removed=removed, total=total),
+                    parent=parent,  # type: ignore[arg-type]
                 )
         for c in selected:
             known_exes.add(c.path)
@@ -472,6 +477,7 @@ def _run_initial_games_scan(
     ignored_exes: set[str],
     logger: logging.Logger,
     show_empty_msg: bool,
+    parent: object | None = None,
 ) -> None:
     lang = get_config_language(cfg)
     noise_re = re.compile(cfg["noise_regex"])
@@ -489,6 +495,7 @@ def _run_initial_games_scan(
             show_info(
                 t("app_title", lang),
                 t("initial_scan_empty_msg", lang),
+                parent=parent,  # type: ignore[arg-type]
             )
         return
 
@@ -501,31 +508,22 @@ def _run_initial_games_scan(
         logger,
         deferred_until=None,
         notify_on_apply=True,
+        parent=parent,
     )
 
 
-def _open_vpn_apps_manager(
+def _apply_vpn_apps_update(
+    new_exes: list[str],
+    new_keywords: list[str],
+    sync_amnezia: bool,
     logger: logging.Logger,
     override_lang: str | None = None,
-) -> None:
-    """Открыть окно управления приложениями через VPN и синхронизировать AmneziaVPN."""
+) -> str:
+    """Сохранить обновлённый список VPN-приложений в config.json и при необходимости очистить обход."""
     cfg = ensure_config(logger)
     if override_lang:
         cfg["language"] = normalize_lang(override_lang)
     lang = get_config_language(cfg)
-
-    current_exes = [
-        str(e).lower()
-        for e in cfg.get("protected_exe_names", [])
-        if str(e).lower() not in SYSTEM_PROTECTED_EXE_NAMES
-    ]
-    current_keywords = [str(k).lower() for k in cfg.get("protected_keywords", [])]
-
-    saved, new_exes, new_keywords, sync_amnezia = manage_vpn_apps_dialog(
-        current_exes, current_keywords, lang=lang
-    )
-    if not saved:
-        return
 
     new_exes_set = {e.lower() for e in new_exes}
     cfg["protected_exe_names"] = sorted(new_exes_set | SYSTEM_PROTECTED_EXE_NAMES)
@@ -575,13 +573,38 @@ def _open_vpn_apps_manager(
                 removed_count,
                 ", ".join(to_remove),
             )
-            show_info(
-                t("app_title", lang),
-                t("vpn_apps_saved_synced_msg", lang, removed=removed_count, total=total),
-            )
-            return
+            return t("vpn_apps_saved_synced_msg", lang, removed=removed_count, total=total)
 
-    show_info(t("app_title", lang), t("vpn_apps_saved_msg", lang))
+    return t("vpn_apps_saved_msg", lang)
+
+
+def _open_vpn_apps_manager(
+    logger: logging.Logger,
+    override_lang: str | None = None,
+) -> None:
+    """Открыть окно управления приложениями через VPN и синхронизировать AmneziaVPN."""
+    cfg = ensure_config(logger)
+    if override_lang:
+        cfg["language"] = normalize_lang(override_lang)
+    lang = get_config_language(cfg)
+
+    current_exes = [
+        str(e).lower()
+        for e in cfg.get("protected_exe_names", [])
+        if str(e).lower() not in SYSTEM_PROTECTED_EXE_NAMES
+    ]
+    current_keywords = [str(k).lower() for k in cfg.get("protected_keywords", [])]
+
+    saved, new_exes, new_keywords, sync_amnezia = manage_vpn_apps_dialog(
+        current_exes, current_keywords, lang=lang
+    )
+    if not saved:
+        return
+
+    msg = _apply_vpn_apps_update(
+        new_exes, new_keywords, sync_amnezia, logger, override_lang=lang
+    )
+    show_info(t("app_title", lang), msg)
 
 
 def _open_ping_tester(
@@ -662,6 +685,109 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         flag_lock = threading.Lock()
         ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
         deferred_until: dict[str, float] = {}
+        tray_holder: dict[str, pystray.Icon | None] = {"icon": None}
+
+        def _build_snapshot() -> dict[str, object]:
+            cur_cfg = ensure_config(logger)
+            exes = [
+                str(e).lower()
+                for e in cur_cfg.get("protected_exe_names", [])
+                if str(e).lower() not in SYSTEM_PROTECTED_EXE_NAMES
+            ]
+            kws = [str(k).lower() for k in cur_cfg.get("protected_keywords", [])]
+            return {
+                "lang": current_lang[0],
+                "bypass_count": len(read_except_apps()),
+                "vpn_exes": exes,
+                "vpn_keywords": kws,
+                "ping_servers": cur_cfg.get("ping_servers", []),
+                "poll_interval_seconds": int(cur_cfg.get("poll_interval_seconds", 3600)),
+                "auto_remove_deleted": bool(cur_cfg.get("auto_remove_deleted", True)),
+                "restart_on_auto_remove": bool(cur_cfg.get("restart_on_auto_remove", False)),
+                "autostart_enabled": is_autostart_enabled(),
+            }
+
+        def _sync_language(new_lang: str, from_window: bool) -> None:
+            norm = normalize_lang(new_lang)
+            current_lang[0] = norm
+            latest_cfg = ensure_config(logger)
+            latest_cfg["language"] = norm
+            save_config(latest_cfg)
+            logger.info("Язык интерфейса переключён на: %s", norm)
+            if not from_window:
+                window.set_language(norm, notify_callback=False)
+            if tray_holder["icon"] is not None:
+                tray_holder["icon"].update_menu()
+
+        def _save_ping_servers_cb(updated: list[PingServer]) -> None:
+            latest_cfg = ensure_config(logger)
+            latest_cfg["ping_servers"] = [s.to_dict() for s in updated]
+            save_config(latest_cfg)
+            logger.info("Сохранено серверов для пинга: %d", len(updated))
+
+        def _save_settings_cb(
+            poll_seconds: int,
+            auto_remove: bool,
+            restart_on_auto_remove: bool,
+            autostart_val: bool,
+            lang_val: str,
+        ) -> None:
+            latest_cfg = ensure_config(logger)
+            latest_cfg["poll_interval_seconds"] = max(60, int(poll_seconds))
+            latest_cfg["auto_remove_deleted"] = bool(auto_remove)
+            latest_cfg["restart_on_auto_remove"] = bool(restart_on_auto_remove)
+            latest_cfg["language"] = normalize_lang(lang_val)
+            save_config(latest_cfg)
+            set_autostart(bool(autostart_val))
+            current_lang[0] = latest_cfg["language"]
+            if tray_holder["icon"] is not None:
+                tray_holder["icon"].update_menu()
+            wake_event.set()
+            logger.info(
+                "Настройки сохранены: interval=%d, auto_remove=%s, autostart=%s",
+                latest_cfg["poll_interval_seconds"],
+                auto_remove,
+                autostart_val,
+            )
+
+        def _trigger_scan_now() -> None:
+            with flag_lock:
+                manual_scan_flag["requested"] = True
+            wake_event.set()
+
+        def _trigger_scan_initial() -> None:
+            with flag_lock:
+                manual_scan_flag["initial_games"] = True
+            wake_event.set()
+
+        def _quit_all() -> None:
+            logger.info("Завершение работы пользователем.")
+            stop_event.set()
+            wake_event.set()
+            if tray_holder["icon"] is not None:
+                try:
+                    tray_holder["icon"].stop()
+                except Exception:
+                    pass
+            ui_queue.put(window.destroy)
+
+        window = MainAppWindow(
+            get_snapshot=_build_snapshot,
+            on_change_language=lambda lang_val: _sync_language(lang_val, from_window=True),
+            on_save_vpn_apps=lambda exes, kws, sync: _apply_vpn_apps_update(
+                exes, kws, sync, logger, override_lang=current_lang[0]
+            ),
+            on_save_ping_servers=_save_ping_servers_cb,
+            on_save_settings=_save_settings_cb,
+            on_scan_now=_trigger_scan_now,
+            on_scan_initial_games=_trigger_scan_initial,
+            on_open_config=lambda: (ensure_config(logger), os.startfile(str(CONFIG_PATH))),
+            on_open_folder=lambda: os.startfile(str(DATA_DIR)),
+            on_quit_app=_quit_all,
+            icon_path=_get_resource_path(os.path.join("assets", "app_icon.ico")),
+            initial_tab=0,
+            start_hidden=background_mode,
+        )
 
         def _perform_cycle(is_manual: bool, is_initial_games: bool) -> None:
             try:
@@ -675,8 +801,14 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                         def _ui_task() -> None:
                             try:
                                 _run_initial_games_scan(
-                                    cur_cfg, known_exes, ignored_exes, logger, show_empty_msg=True
+                                    cur_cfg,
+                                    known_exes,
+                                    ignored_exes,
+                                    logger,
+                                    show_empty_msg=True,
+                                    parent=window.root,
                                 )
+                                window.refresh_stats()
                             finally:
                                 done.set()
 
@@ -690,6 +822,8 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                     removed_paths, _ = _cleanup_deleted_apps(
                         existing_apps, candidates, known_exes, ignored_exes, cur_cfg, logger
                     )
+                    if removed_paths:
+                        ui_queue.put(window.refresh_stats)
 
                     now = time.monotonic()
                     if is_manual:
@@ -713,7 +847,9 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                                     logger,
                                     deferred_until=None if is_manual else deferred_until,
                                     notify_on_apply=is_manual,
+                                    parent=window.root,
                                 )
+                                window.refresh_stats()
                             finally:
                                 done.set()
 
@@ -732,11 +868,13 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                                             cur_lang,
                                             removed=len(removed_paths),
                                         ),
+                                        parent=window.root,
                                     )
                                 else:
                                     show_info(
                                         t("app_title", cur_lang),
                                         t("scan_none_msg", cur_lang),
+                                        parent=window.root,
                                     )
                             finally:
                                 done.set()
@@ -768,48 +906,26 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 wake_event.wait(timeout=poll_interval)
                 wake_event.clear()
 
-        def _on_manage_vpn_apps(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            ui_queue.put(lambda: _open_vpn_apps_manager(logger, override_lang=current_lang[0]))
-
-        def _on_ping_test(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            ui_queue.put(lambda: _open_ping_tester(logger, override_lang=current_lang[0]))
+        def _on_open_tab(tab_idx: int) -> None:
+            ui_queue.put(lambda: window.show(tab_idx))
 
         def _on_scan_now(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            with flag_lock:
-                manual_scan_flag["requested"] = True
-            wake_event.set()
+            _trigger_scan_now()
 
         def _on_scan_initial(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            with flag_lock:
-                manual_scan_flag["initial_games"] = True
-            wake_event.set()
+            _trigger_scan_initial()
 
         def _on_toggle_autostart(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             new_state = not is_autostart_enabled()
             set_autostart(new_state)
             logger.info("Автозапуск с Windows переключён: %s", new_state)
+            ui_queue.put(window.refresh_stats)
 
         def _set_language(new_lang: str) -> None:
-            norm = normalize_lang(new_lang)
-            current_lang[0] = norm
-            latest_cfg = ensure_config(logger)
-            latest_cfg["language"] = norm
-            save_config(latest_cfg)
-            logger.info("Язык интерфейса переключён на: %s", norm)
-            tray_icon.update_menu()
-
-        def _on_open_config(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            ensure_config(logger)
-            os.startfile(str(CONFIG_PATH))
-
-        def _on_open_folder(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            os.startfile(str(DATA_DIR))
+            ui_queue.put(lambda: _sync_language(new_lang, from_window=False))
 
         def _on_exit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            logger.info("Завершение работы пользователем через трей.")
-            stop_event.set()
-            wake_event.set()
-            icon.stop()
+            _quit_all()
 
         language_submenu = pystray.Menu(
             pystray.MenuItem(
@@ -828,14 +944,24 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
         menu = pystray.Menu(
             pystray.MenuItem(
-                lambda _i: t("tray_vpn_apps", current_lang[0]),
-                _on_manage_vpn_apps,
+                lambda _i: t("tray_open_main", current_lang[0]),
+                lambda _i, _m: _on_open_tab(0),
                 default=True,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                lambda _i: t("tray_vpn_apps", current_lang[0]),
+                lambda _i, _m: _on_open_tab(1),
             ),
             pystray.MenuItem(
                 lambda _i: t("tray_ping_test", current_lang[0]),
-                _on_ping_test,
+                lambda _i, _m: _on_open_tab(2),
             ),
+            pystray.MenuItem(
+                lambda _i: t("tray_settings", current_lang[0]),
+                lambda _i, _m: _on_open_tab(3),
+            ),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 lambda _i: t("tray_scan_now", current_lang[0]),
                 _on_scan_now,
@@ -855,15 +981,6 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                lambda _i: t("tray_open_config", current_lang[0]),
-                _on_open_config,
-            ),
-            pystray.MenuItem(
-                lambda _i: t("tray_open_folder", current_lang[0]),
-                _on_open_folder,
-            ),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
                 lambda _i: t("tray_exit", current_lang[0]),
                 _on_exit,
             ),
@@ -875,21 +992,28 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             "AmneziaVPN Exclusion Watcher",
             menu,
         )
+        tray_holder["icon"] = tray_icon
         tray_icon.run_detached()
 
         worker = threading.Thread(target=_worker_loop, daemon=True)
         worker.start()
 
-        try:
-            while not stop_event.is_set():
+        def _drain_ui_queue() -> None:
+            while True:
                 try:
-                    task = ui_queue.get(timeout=0.25)
+                    task = ui_queue.get_nowait()
                 except queue.Empty:
-                    continue
+                    break
                 try:
                     task()
                 except Exception:
                     logger.exception("Ошибка выполнения UI-задачи в главном потоке")
+            if not stop_event.is_set() and window._alive:
+                window.root.after(150, _drain_ui_queue)
+
+        window.root.after(150, _drain_ui_queue)
+        try:
+            window.run()
         finally:
             stop_event.set()
             wake_event.set()
@@ -897,6 +1021,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 tray_icon.stop()
             except Exception:
                 pass
+            window.destroy()
     finally:
         release_mutex(mutex)
 

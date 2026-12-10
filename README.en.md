@@ -21,7 +21,8 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 - **Detects newly installed & updated apps/games** (hourly by default) and always asks for your confirmation before adding them to AmneziaVPN's bypass list.
 - **Smart update handling:** detects versioned-folder updates (such as `EA Desktop`) and offers to replace the outdated path with the new one.
 - **Automatic cleanup:** removes uninstalled/deleted apps from both AmneziaVPN's `ExceptApps` list and the local state cache (with safeguards against temporarily unmounted/offline drives).
-- **Convenient "Apps via VPN..." dialog:** type any app name (e.g. `spotify`, `firefox`, `opera`) or pick an `.exe` file to keep it routed through VPN (just like Chrome, Telegram, and Discord) and optionally strip matching entries already in AmneziaVPN's bypass list.
+- **Unified Main Window with Tabs:** a clean **Home** hub page for one-click navigation to **Apps via VPN**, **Ping Test**, **Settings**, and quick actions (closing `✕` minimizes to the system tray).
+- **Convenient "Apps via VPN" tab:** type any app name (e.g. `spotify`, `firefox`, `opera`) or pick an `.exe` file to keep it routed through VPN (just like Chrome, Telegram, and Discord) and optionally strip matching entries already in AmneziaVPN's bypass list.
 - **Server Ping Test (2 modes):**
   - *Current VPN* — detects current external IP/country and measures latency to Cloudflare, Google, Discord, and Telegram with a comparison history table for Amnezia Premium locations;
   - *My Servers / `.conf`* — imports AmneziaWG `.conf` files (or custom IP/domain/`vless://` servers), runs parallel ICMP/TCP pings, and sorts fastest-first.
@@ -45,14 +46,14 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 
 | Menu Item | Action |
 | :--- | :--- |
-| **Apps via VPN...** *(double-click)* | Opens the dialog for apps that must always route through VPN (accepts app names or `.exe` files, with automatic removal of existing bypass matches). |
-| **Server Ping Test...** | Opens the ping tester window: compare active VPN locations (country, IP, latency to services) or ping custom / `.conf` servers in parallel. |
+| **Open Main Window** *(double-click)* | Opens the unified dashboard on the **Home** page with quick-navigation cards to all tabs and actions. |
+| **Apps via VPN...** | Opens the tab for managing apps that must always route through VPN. |
+| **Server Ping Test...** | Opens the Ping Test tab: compare active VPN locations or ping custom / `.conf` servers in parallel. |
+| **Settings** | Opens the Settings tab (polling interval, auto-cleanup, Windows startup, language). |
 | **Check Now** | Immediately scans watched folders for new, updated, or deleted executables. |
 | **Find Installed Games & Launchers** | Targeted scan for existing games and launchers (Steam, Epic, EA, Ubisoft, Battle.net, Riot, etc.). |
 | **Start with Windows** | Toggles Windows startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
 | **Язык / Language** | Switches UI language on the fly (`Русский` / `English`). |
-| **Open Settings (`config.json`)** | Opens `config.json` in your default editor. |
-| **Open Logs Folder** | Opens the application data directory. |
 | **Exit** | Gracefully stops the background watcher. |
 
 ---

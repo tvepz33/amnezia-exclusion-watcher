@@ -25,6 +25,7 @@ from ping_tester import (
     parse_server_input,
     tcp_ping,
 )
+from ui import MainAppWindow
 from scanner import (
     discover_default_watch_dirs,
     discover_steam_libraries,
@@ -502,6 +503,51 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertIsNotNone(icmp_avg, icmp_err)
         self.assertIsNotNone(icmp_min)
         self.assertEqual(icmp_loss, 0)
+
+    def test_main_window_instantiation_and_tab_switching(self) -> None:
+        lang_changes: list[str] = []
+        snapshot = {
+            "lang": "ru",
+            "bypass_count": 42,
+            "vpn_exes": ["chrome.exe", "telegram.exe", "discord.exe"],
+            "vpn_keywords": ["spotify"],
+            "ping_servers": [{"name": "Test", "host": "1.1.1.1", "port": 443}],
+            "poll_interval_seconds": 3600,
+            "auto_remove_deleted": True,
+            "restart_on_auto_remove": False,
+            "autostart_enabled": True,
+        }
+        win = MainAppWindow(
+            get_snapshot=lambda: snapshot,
+            on_change_language=lambda l: lang_changes.append(l),
+            on_save_vpn_apps=lambda _e, _k, _s: "saved",
+            on_save_ping_servers=lambda _s: None,
+            on_save_settings=lambda *_args: None,
+            on_scan_now=lambda: None,
+            on_scan_initial_games=lambda: None,
+            on_open_config=lambda: None,
+            on_open_folder=lambda: None,
+            on_quit_app=lambda: None,
+            start_hidden=True,
+        )
+        try:
+            self.assertEqual(len(win.notebook.tabs()), 4)
+            for idx in range(4):
+                win.select_tab(idx)
+                self.assertEqual(win.notebook.index(win.notebook.select()), idx)
+
+            win.set_language("en", notify_callback=True)
+            self.assertEqual(win.lang, "en")
+            self.assertEqual(win.notebook.tab(0, "text"), "Home")
+            self.assertEqual(lang_changes[-1], "en")
+
+            win.set_language("ru", notify_callback=False)
+            self.assertEqual(win.lang, "ru")
+            self.assertEqual(win.notebook.tab(0, "text"), "Главная")
+
+            win.refresh_stats()
+        finally:
+            win.destroy()
 
 
 if __name__ == "__main__":
