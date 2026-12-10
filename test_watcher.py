@@ -1,0 +1,413 @@
+"""Модульные тесты для AmneziaVPN Exclusion Watcher."""
+
+from __future__ import annotations
+
+import os
+import re
+import string
+import tempfile
+import unittest
+import winreg
+from pathlib import Path
+from unittest import mock
+
+import amnezia_registry
+import autostart
+from amnezia_registry import decode_except_apps, encode_except_apps, read_except_apps
+from scanner import (
+    discover_default_watch_dirs,
+    discover_steam_libraries,
+    find_candidates,
+    find_matching_except_apps,
+    find_removed_except_apps,
+    parse_protected_input,
+    parse_steam_libraryfolders_vdf,
+    prune_missing_paths,
+    scan_executables,
+    scan_initial_games_and_launchers,
+)
+
+
+class TestAmneziaWatcher(unittest.TestCase):
+    def test_qt_roundtrip(self) -> None:
+        sample = [
+            {
+                "appName": "cs2.exe",
+                "appPath": "F:/Steam/steamapps/common/Counter-Strike Global Offensive/game/bin/win64/cs2.exe",
+                "packageName": "",
+            },
+            {
+                "appName": "Игра.exe",
+                "appPath": "E:/Игры/Новая папка/Игра.exe",
+                "packageName": "",
+            },
+        ]
+        encoded = encode_except_apps(sample)
+        decoded = decode_except_apps(encoded)
+        self.assertEqual(decoded, sample)
+
+    def test_read_live_registry(self) -> None:
+        apps = read_except_apps()
+        self.assertIsInstance(apps, list)
+        for item in apps:
+            self.assertIn("appName", item)
+            self.assertIn("appPath", item)
+
+    def test_scanner_filters_and_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Защищённые приложения
+            (root / "Google" / "Chrome" / "Application").mkdir(parents=True)
+            (root / "Google" / "Chrome" / "Application" / "chrome.exe").write_bytes(b"")
+            (root / "Telegram Desktop").mkdir(parents=True)
+            (root / "Telegram Desktop" / "Telegram.exe").write_bytes(b"")
+            (root / "Discord" / "app-1.0.9273").mkdir(parents=True)
+            (root / "Discord" / "app-1.0.9273" / "Discord.exe").write_bytes(b"")
+
+            # Служебный шум
+            (root / "MyGame").mkdir(parents=True)
+            (root / "MyGame" / "unins000.exe").write_bytes(b"")
+            (root / "MyGame" / "UnityCrashHandler64.exe").write_bytes(b"")
+            (root / "MyGame" / "vcredist_x64.exe").write_bytes(b"")
+            # Новая игра
+            new_game_exe = root / "MyGame" / "MyGame.exe"
+            new_game_exe.write_bytes(b"")
+
+            # Обновление в версионной папке
+            old_ea_exe = root / "Electronic Arts" / "EA Desktop" / "13.725" / "EADesktop.exe"
+            new_ea_dir = root / "Electronic Arts" / "EA Desktop" / "13.730"
+            new_ea_dir.mkdir(parents=True)
+            new_ea_exe = new_ea_dir / "EADesktop.exe"
+            new_ea_exe.write_bytes(b"")
+
+            # Игнорируемое приложение
+            ignored_exe = root / "IgnoredApp" / "ignored.exe"
+            ignored_exe.parent.mkdir(parents=True)
+            ignored_exe.write_bytes(b"")
+
+            noise_re = re.compile(
+                r"(?i)(unins|uninstall|setup|install|crash|reporter|redist|vcredist|dxsetup|prereq|vc_redist)"
+            )
+            found = scan_executables(
+                watch_dirs=[str(root)],
+                max_depth=4,
+                protected_names={"chrome.exe", "telegram.exe", "discord.exe"},
+                protected_substrings=[r"\google\chrome\\", r"\telegram desktop\\", r"\discord\\"],
+                noise_re=noise_re,
+            )
+
+            found_lower = {p.lower() for p in found}
+            self.assertIn(os.path.normpath(str(new_game_exe)).lower(), found_lower)
+            self.assertIn(os.path.normpath(str(new_ea_exe)).lower(), found_lower)
+            self.assertIn(os.path.normpath(str(ignored_exe)).lower(), found_lower)
+
+            for excluded in (
+                "chrome.exe",
+                "telegram.exe",
+                "discord.exe",
+                "unins000.exe",
+                "unitycrashhandler64.exe",
+                "vcredist_x64.exe",
+            ):
+                self.assertFalse(any(p.endswith(excluded) for p in found_lower), excluded)
+
+            existing_except = [
+                {
+                    "appName": "EADesktop.exe",
+                    "appPath": str(old_ea_exe).replace("\\", "/"),
+                    "packageName": "",
+                }
+            ]
+            candidates = find_candidates(
+                current_exes=found,
+                known_exes=set(),
+                ignored_exes={str(ignored_exe)},
+                existing_except_apps=existing_except,
+            )
+
+            by_name = {c.name: c for c in candidates}
+            self.assertEqual(set(by_name.keys()), {"EADesktop.exe", "MyGame.exe"})
+            self.assertEqual(by_name["MyGame.exe"].kind, "new")
+            self.assertIsNone(by_name["MyGame.exe"].replaces_path)
+            self.assertEqual(by_name["EADesktop.exe"].kind, "updated")
+            self.assertEqual(
+                by_name["EADesktop.exe"].replaces_path.lower(),
+                os.path.normpath(str(old_ea_exe)).lower(),
+            )
+
+    def test_find_removed_except_apps_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_file = root / "Alive" / "alive.exe"
+            existing_file.parent.mkdir(parents=True)
+            existing_file.write_bytes(b"")
+
+            deleted_file = root / "Deleted" / "deleted.exe"
+            pending_update_old = root / "OldVer" / "app.exe"
+
+            missing_drive = next(
+                f"{letter}:\\MissingDriveApp\\app.exe"
+                for letter in reversed(string.ascii_uppercase)
+                if not os.path.isdir(f"{letter}:\\")
+            )
+
+            except_apps = [
+                {"appName": "alive.exe", "appPath": str(existing_file).replace("\\", "/"), "packageName": ""},
+                {"appName": "deleted.exe", "appPath": str(deleted_file).replace("\\", "/"), "packageName": ""},
+                {"appName": "app.exe", "appPath": str(pending_update_old).replace("\\", "/"), "packageName": ""},
+                {"appName": "app.exe", "appPath": missing_drive.replace("\\", "/"), "packageName": ""},
+                {"appName": "EmptyUWP", "appPath": "", "packageName": "Some.UWP"},
+            ]
+
+            removed = find_removed_except_apps(
+                except_apps,
+                skip_paths={str(pending_update_old)},
+            )
+            self.assertEqual(
+                [p.lower() for p in removed],
+                [os.path.normpath(str(deleted_file)).lower()],
+            )
+
+    def test_prune_missing_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_file = root / "alive.exe"
+            existing_file.write_bytes(b"")
+            deleted_file = root / "gone.exe"
+            missing_drive = next(
+                f"{letter}:\\Offline\\game.exe"
+                for letter in reversed(string.ascii_uppercase)
+                if not os.path.isdir(f"{letter}:\\")
+            )
+
+            kept, removed_count = prune_missing_paths(
+                {str(existing_file), str(deleted_file), missing_drive}
+            )
+            self.assertEqual(removed_count, 1)
+            kept_lower = {p.lower() for p in kept}
+            self.assertIn(os.path.normpath(str(existing_file)).lower(), kept_lower)
+            self.assertIn(os.path.normpath(missing_drive).lower(), kept_lower)
+            self.assertNotIn(os.path.normpath(str(deleted_file)).lower(), kept_lower)
+
+    def test_update_except_apps_no_op_and_removal(self) -> None:
+        sample = [
+            {"appName": "keep.exe", "appPath": "C:/Apps/keep.exe", "packageName": ""},
+            {"appName": "remove.exe", "appPath": "C:/Apps/remove.exe", "packageName": ""},
+        ]
+
+        with mock.patch.object(amnezia_registry, "read_except_apps", return_value=sample), \
+             mock.patch.object(winreg, "CreateKeyEx") as mock_create_key:
+            added, removed, total = amnezia_registry.update_except_apps(
+                add_paths=[],
+                remove_paths=[r"C:\Apps\nonexistent.exe"],
+                restart_amnezia=False,
+            )
+            self.assertEqual((added, removed, total), (0, 0, 2))
+            mock_create_key.assert_not_called()
+
+        stored_values: dict[str, tuple[int, object]] = {}
+
+        class FakeKey:
+            def __enter__(self) -> FakeKey:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def fake_set_value(_key: object, name: str, _res: int, reg_type: int, value: object) -> None:
+            stored_values[name] = (reg_type, value)
+
+        def fake_query_value(_key: object, name: str) -> tuple[object, int]:
+            reg_type, value = stored_values[name]
+            return value, reg_type
+
+        with mock.patch.object(amnezia_registry, "read_except_apps", return_value=sample), \
+             mock.patch.object(winreg, "CreateKeyEx", return_value=FakeKey()), \
+             mock.patch.object(winreg, "SetValueEx", side_effect=fake_set_value), \
+             mock.patch.object(winreg, "QueryValueEx", side_effect=fake_query_value):
+            added, removed, total = amnezia_registry.update_except_apps(
+                add_paths=[],
+                remove_paths=[r"C:\Apps\remove.exe"],
+                restart_amnezia=False,
+            )
+            self.assertEqual((added, removed, total), (0, 1, 1))
+            reg_type, raw_bytes = stored_values[amnezia_registry.VALUE_NAME]
+            self.assertEqual(reg_type, winreg.REG_BINARY)
+            decoded = decode_except_apps(raw_bytes)  # type: ignore[arg-type]
+            self.assertEqual(decoded, [sample[0]])
+
+    def test_discover_steam_libraries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib1 = root / "SteamMain"
+            lib2 = root / "SteamLibD"
+            lib1.mkdir()
+            lib2.mkdir()
+            vdf = root / "libraryfolders.vdf"
+            lib1_esc = str(lib1).replace("\\", "\\\\")
+            lib2_esc = str(lib2).replace("\\", "\\\\")
+            missing_esc = str(root / "MissingLib").replace("\\", "\\\\")
+            vdf.write_text(
+                f'"libraryfolders"\n{{\n'
+                f'  "0" {{ "path" "{lib1_esc}" }}\n'
+                f'  "1" {{ "path" "{lib2_esc}" }}\n'
+                f'  "2" {{ "path" "{missing_esc}" }}\n'
+                f'}}\n',
+                encoding="utf-8",
+            )
+            parsed = parse_steam_libraryfolders_vdf(vdf)
+            parsed_lower = [p.lower() for p in parsed]
+            self.assertEqual(
+                parsed_lower,
+                [
+                    os.path.normpath(str(lib1)).lower(),
+                    os.path.normpath(str(lib2)).lower(),
+                ],
+            )
+
+        steam_root, live_libs = discover_steam_libraries()
+        if steam_root:
+            live_lower = {p.lower() for p in live_libs}
+            self.assertIn(steam_root.lower(), live_lower)
+
+    def test_discover_default_watch_dirs_portable(self) -> None:
+        dirs = discover_default_watch_dirs()
+        self.assertGreater(len(dirs), 0)
+        for d in dirs:
+            self.assertTrue(os.path.isdir(d), f"Directory should exist: {d}")
+            self.assertNotIn("%", d)
+
+    def test_autostart_registry_mocked(self) -> None:
+        fake_run: dict[str, str] = {}
+
+        class FakeKey:
+            def __enter__(self) -> FakeKey:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def fake_open(_hkey: int, _subkey: str, _res: int, _sam: int) -> FakeKey:
+            return FakeKey()
+
+        def fake_create(_hkey: int, _subkey: str, _res: int, _sam: int) -> FakeKey:
+            return FakeKey()
+
+        def fake_query(_key: object, name: str) -> tuple[str, int]:
+            if name not in fake_run:
+                raise FileNotFoundError(name)
+            return fake_run[name], winreg.REG_SZ
+
+        def fake_set(_key: object, name: str, _res: int, _type: int, value: str) -> None:
+            fake_run[name] = value
+
+        def fake_delete(_key: object, name: str) -> None:
+            if name not in fake_run:
+                raise FileNotFoundError(name)
+            del fake_run[name]
+
+        with mock.patch.object(winreg, "OpenKey", side_effect=fake_open), \
+             mock.patch.object(winreg, "CreateKeyEx", side_effect=fake_create), \
+             mock.patch.object(winreg, "QueryValueEx", side_effect=fake_query), \
+             mock.patch.object(winreg, "SetValueEx", side_effect=fake_set), \
+             mock.patch.object(winreg, "DeleteValue", side_effect=fake_delete):
+            self.assertFalse(autostart.is_autostart_enabled())
+            autostart.set_autostart(True)
+            self.assertTrue(autostart.is_autostart_enabled())
+            self.assertIn("--background", fake_run[autostart.RUN_VALUE_NAME])
+            autostart.set_autostart(False)
+            self.assertFalse(autostart.is_autostart_enabled())
+
+    def test_initial_games_scan_excludes_existing_and_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "GameA").mkdir()
+            game_a = root / "GameA" / "GameA.exe"
+            game_a.write_bytes(b"")
+
+            (root / "GameB").mkdir()
+            game_b = root / "GameB" / "GameB.exe"
+            game_b.write_bytes(b"")
+
+            (root / "Discord").mkdir()
+            (root / "Discord" / "Discord.exe").write_bytes(b"")
+
+            (root / "GameA" / "unins000.exe").write_bytes(b"")
+
+            existing = [
+                {
+                    "appName": "GameA.exe",
+                    "appPath": str(game_a).replace("\\", "/"),
+                    "packageName": "",
+                }
+            ]
+            cands = scan_initial_games_and_launchers(
+                protected_names={"discord.exe"},
+                protected_substrings=[r"\discord\\"],
+                noise_re=re.compile(r"(?i)(unins|crash)"),
+                existing_except_apps=existing,
+                extra_dirs=[str(root)],
+            )
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0].name, "GameB.exe")
+
+    def test_parse_protected_input(self) -> None:
+        self.assertEqual(parse_protected_input("firefox.exe"), ("exe", "firefox.exe"))
+        self.assertEqual(
+            parse_protected_input('  "C:\\Program Files\\Mozilla Firefox\\firefox.exe"  '),
+            ("exe", "firefox.exe"),
+        )
+        self.assertEqual(parse_protected_input("Spotify"), ("keyword", "spotify"))
+        self.assertEqual(parse_protected_input("opera gx"), ("keyword", "opera gx"))
+        self.assertIsNone(parse_protected_input(""))
+        self.assertIsNone(parse_protected_input("a"))
+        self.assertIsNone(parse_protected_input("C:\\dir\\.exe"))
+
+    def test_protected_keywords_in_scanner_and_except_apps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mozilla Firefox").mkdir()
+            ff_exe = root / "Mozilla Firefox" / "browser_main.exe"
+            ff_exe.write_bytes(b"")
+
+            (root / "Spotify").mkdir()
+            sp_exe = root / "Spotify" / "Spotify.exe"
+            sp_exe.write_bytes(b"")
+
+            (root / "NormalGame").mkdir()
+            game_exe = root / "NormalGame" / "Game.exe"
+            game_exe.write_bytes(b"")
+
+            found = scan_executables(
+                watch_dirs=[str(root)],
+                max_depth=3,
+                protected_names={"chrome.exe"},
+                protected_substrings=[],
+                noise_re=re.compile(r"(?i)unins"),
+                protected_keywords=["firefox", "spotify"],
+            )
+            found_lower = {p.lower() for p in found}
+            self.assertEqual(found_lower, {os.path.normpath(str(game_exe)).lower()})
+
+        existing = [
+            {"appName": "browser_main.exe", "appPath": "C:/Program Files/Mozilla Firefox/browser_main.exe", "packageName": ""},
+            {"appName": "Spotify.exe", "appPath": "C:/Users/Test/AppData/Roaming/Spotify/Spotify.exe", "packageName": ""},
+            {"appName": "cs2.exe", "appPath": "F:/Steam/steamapps/common/CS/cs2.exe", "packageName": ""},
+        ]
+        matches = find_matching_except_apps(
+            existing_except_apps=existing,
+            protected_names={"chrome.exe"},
+            protected_substrings=[],
+            protected_keywords=["firefox", "spotify"],
+        )
+        self.assertEqual(
+            [m.lower() for m in matches],
+            [
+                r"c:\program files\mozilla firefox\browser_main.exe",
+                r"c:\users\test\appdata\roaming\spotify\spotify.exe",
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

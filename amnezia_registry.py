@@ -1,0 +1,185 @@
+"""Чтение и запись списка исключений приложений AmneziaVPN в реестре Windows."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import time
+import winreg
+from pathlib import Path
+
+REG_PATH = r"Software\AmneziaVPN.ORG\AmneziaVPN\Conf"
+VALUE_NAME = "ExceptApps"
+DEFAULT_AMNEZIA_EXE = r"C:\Program Files\AmneziaVPN\AmneziaVPN.exe"
+
+# QDataStream::Qt_4_0: QMetaType::QJsonArray (47) + 97 = 144; байт is_null отсутствует в Qt_4_0.
+QT_QJSONARRAY_TYPE_ID = 144
+
+
+def _normalize_qt_path(path: str) -> str:
+    return os.path.normpath(path).replace("\\", "/")
+
+
+def encode_except_apps(apps: list[dict]) -> bytes:
+    """Сериализовать QVariant(QJsonArray) в формат Qt 6.7 QSettings REG_BINARY."""
+    json_bytes = json.dumps(apps, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    qdatastream = struct.pack(">II", QT_QJSONARRAY_TYPE_ID, len(json_bytes)) + json_bytes
+    variant_str = "@Variant(" + qdatastream.decode("latin-1") + ")"
+    return variant_str.encode("utf-16-le")
+
+
+def decode_except_apps(data: bytes) -> list[dict]:
+    """Десериализовать REG_BINARY значение ExceptApps из реестра Windows."""
+    if not data:
+        return []
+    text = data.decode("utf-16-le")
+    if not (text.startswith("@Variant(") and text.endswith(")")):
+        raise ValueError("Некорректная обёртка @Variant(...) в значении ExceptApps")
+    raw = text[9:-1].encode("latin-1")
+    if len(raw) < 8:
+        raise ValueError("Слишком короткие данные QDataStream для ExceptApps")
+    type_id, json_len = struct.unpack(">II", raw[:8])
+    if type_id != QT_QJSONARRAY_TYPE_ID:
+        raise ValueError(f"Неожиданный type_id QVariant: {type_id}")
+    payload = raw[8 : 8 + json_len]
+    if len(payload) != json_len:
+        raise ValueError("Повреждённые или усечённые JSON-данные в ExceptApps")
+    parsed = json.loads(payload.decode("utf-8"))
+    if not isinstance(parsed, list):
+        raise ValueError("Ожидался JSON-массив в ExceptApps")
+    return parsed
+
+
+def read_except_apps() -> list[dict]:
+    """Прочитать текущий список ExceptApps из HKCU реестра."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ) as key:
+            data, reg_type = winreg.QueryValueEx(key, VALUE_NAME)
+            if reg_type != winreg.REG_BINARY:
+                raise ValueError(f"Неожиданный тип реестра для {VALUE_NAME}: {reg_type}")
+            return decode_except_apps(data)
+    except FileNotFoundError:
+        return []
+
+
+def _is_amnezia_running() -> bool:
+    result = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq AmneziaVPN.exe", "/NH"],
+        capture_output=True,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    return "AmneziaVPN.exe" in result.stdout
+
+
+def _stop_amnezia_ui() -> bool:
+    if not _is_amnezia_running():
+        return False
+    subprocess.run(
+        ["taskkill", "/IM", "AmneziaVPN.exe", "/F"],
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    time.sleep(1.5)
+    return True
+
+
+def _launch_amnezia_ui(amnezia_exe: str) -> None:
+    if not os.path.isfile(amnezia_exe):
+        return
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    subprocess.Popen(
+        [amnezia_exe],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+
+
+def update_except_apps(
+    add_paths: list[str],
+    remove_paths: list[str] | None = None,
+    backup_dir: Path | None = None,
+    restart_amnezia: bool = True,
+    amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
+) -> tuple[int, int, int]:
+    """Обновить ExceptApps в реестре: удалить устаревшие и добавить новые пути."""
+    current_apps = read_except_apps()
+
+    remove_set = {_normalize_qt_path(p).lower() for p in (remove_paths or [])}
+    updated_apps: list[dict] = []
+    seen_paths: set[str] = set()
+    removed_count = 0
+
+    for entry in current_apps:
+        app_path = entry.get("appPath", "")
+        norm = _normalize_qt_path(app_path).lower() if app_path else ""
+        if norm and norm in remove_set:
+            removed_count += 1
+            continue
+        if norm and norm in seen_paths:
+            continue
+        if norm:
+            seen_paths.add(norm)
+        updated_apps.append(entry)
+
+    added_count = 0
+    for path in add_paths:
+        qt_path = _normalize_qt_path(path)
+        key = qt_path.lower()
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        updated_apps.append(
+            {
+                "appName": os.path.basename(path),
+                "appPath": qt_path,
+                "packageName": "",
+            }
+        )
+        added_count += 1
+
+    if added_count == 0 and removed_count == 0:
+        return 0, 0, len(current_apps)
+
+    encoded = encode_except_apps(updated_apps)
+    # Проверка обратимости перед записью в реестр
+    if decode_except_apps(encoded) != updated_apps:
+        raise RuntimeError("Ошибка проверки сериализации ExceptApps перед записью")
+
+    if backup_dir is not None:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_file = backup_dir / "except_apps_backup.json"
+        backup_file.write_text(
+            json.dumps(current_apps, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    was_running = False
+    if restart_amnezia:
+        was_running = _stop_amnezia_ui()
+
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        REG_PATH,
+        0,
+        winreg.KEY_SET_VALUE | winreg.KEY_READ,
+    ) as key:
+        winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_BINARY, encoded)
+        winreg.SetValueEx(key, "appsSplitTunnelingEnabled", 0, winreg.REG_SZ, "true")
+        winreg.SetValueEx(key, "appsRouteMode", 0, winreg.REG_DWORD, 2)
+
+        read_back, read_type = winreg.QueryValueEx(key, VALUE_NAME)
+        if read_type != winreg.REG_BINARY or len(decode_except_apps(read_back)) != len(updated_apps):
+            raise RuntimeError("Не удалось верифицировать записанный список ExceptApps в реестре")
+
+    if restart_amnezia and was_running:
+        _launch_amnezia_ui(amnezia_exe)
+
+    return added_count, removed_count, len(updated_apps)
