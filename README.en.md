@@ -22,6 +22,9 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 - **Smart update handling:** detects versioned-folder updates (such as `EA Desktop`) and offers to replace the outdated path with the new one.
 - **Automatic cleanup:** removes uninstalled/deleted apps from both AmneziaVPN's `ExceptApps` list and the local state cache (with safeguards against temporarily unmounted/offline drives).
 - **Convenient "Apps via VPN..." dialog:** type any app name (e.g. `spotify`, `firefox`, `opera`) or pick an `.exe` file to keep it routed through VPN (just like Chrome, Telegram, and Discord) and optionally strip matching entries already in AmneziaVPN's bypass list.
+- **Server Ping Test (2 modes):**
+  - *Current VPN* — detects current external IP/country and measures latency to Cloudflare, Google, Discord, and Telegram with a comparison history table for Amnezia Premium locations;
+  - *My Servers / `.conf`* — imports AmneziaWG `.conf` files (or custom IP/domain/`vless://` servers), runs parallel ICMP/TCP pings, and sorts fastest-first.
 - **Zero-config portability:** on first launch, automatically locates `AmneziaVPN.exe`, all Steam libraries (via Registry & `libraryfolders.vdf`), Epic Games installs, `Program Files`, `AppData\Local\Programs`, and other standard directories.
 - **Bilingual UI (Russian / English):** auto-detects Windows UI language on first run; switch anytime in the first-run wizard or via the tray **Язык / Language** submenu.
 - **Safe by design:** writes a JSON backup (`backups\except_apps_backup.json`) before modifying `HKCU\Software\AmneziaVPN.ORG\AmneziaVPN\Conf\ExceptApps` and filters out installers, crash reporters, and redistributables (`unins*`, `vcredist*`, `crash*`, `updater*`, etc.).
@@ -43,6 +46,7 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 | Menu Item | Action |
 | :--- | :--- |
 | **Apps via VPN...** *(double-click)* | Opens the dialog for apps that must always route through VPN (accepts app names or `.exe` files, with automatic removal of existing bypass matches). |
+| **Server Ping Test...** | Opens the ping tester window: compare active VPN locations (country, IP, latency to services) or ping custom / `.conf` servers in parallel. |
 | **Check Now** | Immediately scans watched folders for new, updated, or deleted executables. |
 | **Find Installed Games & Launchers** | Targeted scan for existing games and launchers (Steam, Epic, EA, Ubisoft, Battle.net, Riot, etc.). |
 | **Start with Windows** | Toggles Windows startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
@@ -65,11 +69,13 @@ Key `config.json` options:
 - `restart_on_auto_remove` — restart `AmneziaVPN.exe` immediately after silent cleanup (default: `false`, so an active VPN tunnel is not interrupted unexpectedly).
 - `watch_dirs` — list of monitored directories (auto-generated on first run).
 - `protected_exe_names`, `protected_keywords`, `protected_path_substrings` — apps and keywords that must always use VPN.
+- `ping_servers` — saved server list for the ping tester window.
 - `noise_regex` — regex pattern used to filter out installers, crash reporters, and redistributables.
 
 Command-line flags:
 - `--background` — start silently in the system tray without the first-run wizard (used by autostart).
 - `--vpn-apps` — open the "Apps via VPN..." dialog directly.
+- `--ping` — open the Server Ping Test dialog directly.
 - `--lang ru|en` — override the UI language for that launch.
 - `--scan-now` — run a single manual scan and exit.
 - `--init-baseline` — create the initial executable snapshot without prompts and exit.

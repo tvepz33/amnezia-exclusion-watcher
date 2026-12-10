@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from typing import Callable
 
 from i18n import normalize_lang, t
+from ping_tester import (
+    CurrentVpnProbe,
+    PingResult,
+    PingServer,
+    measure_servers_parallel,
+    parse_conf_file,
+    parse_conf_files_in_dir,
+    parse_server_input,
+    probe_current_vpn,
+)
 from scanner import Candidate, parse_protected_input
 
 
@@ -420,3 +432,400 @@ def manage_vpn_apps_dialog(
         list(result["keywords"]),  # type: ignore[arg-type]
         bool(result["sync_amnezia"]),
     )
+
+
+def _latency_tag(ms: float | None) -> str:
+    if ms is None:
+        return "ping_bad"
+    if ms < 70.0:
+        return "ping_good"
+    if ms < 150.0:
+        return "ping_medium"
+    return "ping_bad"
+
+
+def _fmt_ms(ms: float | None, lang: str) -> str:
+    if ms is None:
+        return "—"
+    return f"{ms:.0f} ms"
+
+
+def ping_tester_dialog(
+    servers: list[PingServer],
+    on_save_servers: Callable[[list[PingServer]], None],
+    lang: str = "ru",
+) -> None:
+    """Окно тестирования пинга: проверка текущего VPN и список серверов / .conf."""
+    lang = normalize_lang(lang)
+    current_servers: list[PingServer] = list(servers)
+    last_results: dict[tuple[str, int | None], PingResult] = {}
+    current_history: list[tuple[CurrentVpnProbe, str]] = []
+    alive = [True]
+
+    root = tk.Tk()
+    root.title(t("ping_title", lang))
+    root.geometry("780x540")
+    root.minsize(680, 460)
+    root.attributes("-topmost", True)
+
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
+
+    tab_current = ttk.Frame(notebook, padding=(10, 10))
+    tab_servers = ttk.Frame(notebook, padding=(10, 10))
+    notebook.add(tab_current, text=t("ping_tab_current", lang))
+    notebook.add(tab_servers, text=t("ping_tab_servers", lang))
+
+    status_var = tk.StringVar(value=t("ping_status_idle", lang))
+
+    def _safe_after(fn: Callable[[], None]) -> None:
+        if not alive[0]:
+            return
+        try:
+            root.after(0, fn)
+        except tk.TclError:
+            pass
+
+    # --- Вкладка 1: Текущий VPN ---
+    ttk.Label(
+        tab_current,
+        text=t("ping_current_desc", lang),
+        wraplength=730,
+    ).pack(fill=tk.X, pady=(0, 8))
+
+    cur_btn_bar = ttk.Frame(tab_current)
+    cur_btn_bar.pack(fill=tk.X, pady=(0, 8))
+
+    cur_cols = ("time", "location", "ip", "avg", "cf", "google", "discord", "telegram")
+    cur_tree_frame = ttk.Frame(tab_current)
+    cur_tree_frame.pack(fill=tk.BOTH, expand=True)
+
+    cur_tree = ttk.Treeview(cur_tree_frame, columns=cur_cols, show="headings", selectmode="browse")
+    cur_scroll = ttk.Scrollbar(cur_tree_frame, orient=tk.VERTICAL, command=cur_tree.yview)
+    cur_tree.configure(yscrollcommand=cur_scroll.set)
+    cur_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    cur_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+    cur_tree.tag_configure("ping_good", foreground="#15803d")
+    cur_tree.tag_configure("ping_medium", foreground="#b45309")
+    cur_tree.tag_configure("ping_bad", foreground="#b91c1c")
+
+    cur_headings = {
+        "time": (t("ping_col_time", lang), 72),
+        "location": (t("ping_col_location", lang), 155),
+        "ip": (t("ping_col_ip", lang), 115),
+        "avg": (t("ping_col_avg", lang), 80),
+        "cf": ("Cloudflare", 80),
+        "google": ("Google", 75),
+        "discord": ("Discord", 75),
+        "telegram": ("Telegram", 80),
+    }
+    for col, (title_txt, width) in cur_headings.items():
+        cur_tree.heading(col, text=title_txt)
+        anchor = tk.W if col in ("location", "ip") else tk.CENTER
+        cur_tree.column(col, width=width, minwidth=60, anchor=anchor)
+
+    def _render_current_history() -> None:
+        cur_tree.delete(*cur_tree.get_children())
+        for probe, _iid in current_history:
+            avg_txt = _fmt_ms(probe.avg_ms, lang) if probe.avg_ms is not None else t("ping_unreachable", lang)
+            vals = (
+                probe.timestamp,
+                probe.location,
+                probe.ip,
+                avg_txt,
+                _fmt_ms(probe.targets.get("Cloudflare"), lang),
+                _fmt_ms(probe.targets.get("Google"), lang),
+                _fmt_ms(probe.targets.get("Discord"), lang),
+                _fmt_ms(probe.targets.get("Telegram"), lang),
+            )
+            cur_tree.insert("", tk.END, values=vals, tags=(_latency_tag(probe.avg_ms),))
+
+    def _sort_current_by_avg() -> None:
+        current_history.sort(
+            key=lambda item: (
+                1 if item[0].avg_ms is None else 0,
+                item[0].avg_ms if item[0].avg_ms is not None else float("inf"),
+            )
+        )
+        _render_current_history()
+
+    cur_tree.heading("avg", text=t("ping_col_avg", lang) + " ▼", command=_sort_current_by_avg)
+
+    def _run_current_probe() -> None:
+        test_cur_btn.configure(state=tk.DISABLED)
+        status_var.set(t("ping_status_testing_current", lang))
+
+        def _worker() -> None:
+            probe = probe_current_vpn(count=3)
+
+            def _apply() -> None:
+                if not alive[0]:
+                    return
+                current_history.insert(0, (probe, probe.timestamp))
+                _render_current_history()
+                test_cur_btn.configure(state=tk.NORMAL)
+                status_var.set(t("ping_status_done", lang))
+
+            _safe_after(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _clear_current_history() -> None:
+        current_history.clear()
+        _render_current_history()
+
+    test_cur_btn = ttk.Button(
+        cur_btn_bar,
+        text=t("ping_btn_test_current", lang),
+        command=_run_current_probe,
+    )
+    test_cur_btn.pack(side=tk.LEFT, padx=(0, 6))
+    ttk.Button(
+        cur_btn_bar,
+        text=t("ping_btn_clear_history", lang),
+        command=_clear_current_history,
+    ).pack(side=tk.LEFT)
+
+    # --- Вкладка 2: Мои серверы / .conf ---
+    ttk.Label(
+        tab_servers,
+        text=t("ping_servers_desc", lang),
+        wraplength=730,
+    ).pack(fill=tk.X, pady=(0, 8))
+
+    add_row = ttk.Frame(tab_servers)
+    add_row.pack(fill=tk.X, pady=(0, 2))
+
+    name_var = tk.StringVar()
+    addr_var = tk.StringVar()
+
+    ttk.Label(add_row, text=t("ping_lbl_name", lang)).pack(side=tk.LEFT, padx=(0, 4))
+    name_entry = ttk.Entry(add_row, textvariable=name_var, width=18)
+    name_entry.pack(side=tk.LEFT, padx=(0, 8))
+
+    ttk.Label(add_row, text=t("ping_lbl_addr", lang)).pack(side=tk.LEFT, padx=(0, 4))
+    addr_entry = ttk.Entry(add_row, textvariable=addr_var)
+    addr_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+    ttk.Label(
+        tab_servers,
+        text=t("ping_addr_hint", lang),
+        foreground="#555555",
+    ).pack(fill=tk.X, pady=(0, 6))
+
+    srv_tools = ttk.Frame(tab_servers)
+    srv_tools.pack(fill=tk.X, pady=(0, 6))
+
+    srv_cols = ("name", "address", "ping", "min", "loss", "method")
+    srv_tree_frame = ttk.Frame(tab_servers)
+    srv_tree_frame.pack(fill=tk.BOTH, expand=True)
+
+    srv_tree = ttk.Treeview(srv_tree_frame, columns=srv_cols, show="headings", selectmode="extended")
+    srv_scroll = ttk.Scrollbar(srv_tree_frame, orient=tk.VERTICAL, command=srv_tree.yview)
+    srv_tree.configure(yscrollcommand=srv_scroll.set)
+    srv_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    srv_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+    srv_tree.tag_configure("ping_good", foreground="#15803d")
+    srv_tree.tag_configure("ping_medium", foreground="#b45309")
+    srv_tree.tag_configure("ping_bad", foreground="#b91c1c")
+    srv_tree.tag_configure("ping_idle", foreground="#334155")
+
+    srv_headings = {
+        "name": (t("ping_col_server", lang), 185, tk.W),
+        "address": (t("ping_col_address", lang), 210, tk.W),
+        "ping": (t("ping_col_ping", lang), 95, tk.CENTER),
+        "min": (t("ping_col_min", lang), 80, tk.CENTER),
+        "loss": (t("ping_col_loss", lang), 75, tk.CENTER),
+        "method": (t("ping_col_method", lang), 75, tk.CENTER),
+    }
+    for col, (title_txt, width, anchor) in srv_headings.items():
+        srv_tree.heading(col, text=title_txt)
+        srv_tree.column(col, width=width, minwidth=60, anchor=anchor)
+
+    def _srv_key(srv: PingServer) -> tuple[str, int | None]:
+        return (srv.host.lower(), srv.port)
+
+    def _render_servers() -> None:
+        srv_tree.delete(*srv_tree.get_children())
+        for idx, srv in enumerate(current_servers):
+            res = last_results.get(_srv_key(srv))
+            if res is None:
+                vals = (srv.name, srv.address_label(), "—", "—", "—", "—")
+                tag = "ping_idle"
+            else:
+                ping_txt = (
+                    _fmt_ms(res.avg_ms, lang)
+                    if res.avg_ms is not None
+                    else t("ping_unreachable", lang)
+                )
+                min_txt = _fmt_ms(res.min_ms, lang)
+                vals = (
+                    srv.name,
+                    srv.address_label(),
+                    ping_txt,
+                    min_txt,
+                    f"{res.loss_pct}%",
+                    res.method,
+                )
+                tag = _latency_tag(res.avg_ms)
+            srv_tree.insert("", tk.END, iid=str(idx), values=vals, tags=(tag,))
+
+    def _add_servers_unique(new_items: list[PingServer]) -> int:
+        existing_keys = {_srv_key(s) for s in current_servers}
+        added = 0
+        for item in new_items:
+            k = _srv_key(item)
+            if k not in existing_keys:
+                existing_keys.add(k)
+                current_servers.append(item)
+                added += 1
+        if added > 0:
+            on_save_servers(list(current_servers))
+            _render_servers()
+        return added
+
+    def _on_add_server() -> None:
+        parsed = parse_server_input(name_var.get(), addr_var.get())
+        if parsed is None:
+            messagebox.showwarning(
+                t("ping_warn_bad_server_title", lang),
+                t("ping_warn_bad_server_msg", lang),
+                parent=root,
+            )
+            return
+        _add_servers_unique([parsed])
+        name_var.set("")
+        addr_var.set("")
+        addr_entry.focus_set()
+
+    def _on_import_conf_files() -> None:
+        paths = filedialog.askopenfilenames(
+            parent=root,
+            title=t("ping_browse_conf_title", lang),
+            filetypes=[
+                (t("ping_filter_conf", lang), "*.conf"),
+                (t("browse_filter_all", lang), "*.*"),
+            ],
+        )
+        if not paths:
+            return
+        parsed_list = [srv for p in paths if (srv := parse_conf_file(p)) is not None]
+        added = _add_servers_unique(parsed_list)
+        if added > 0:
+            messagebox.showinfo(
+                t("ping_info_imported_title", lang),
+                t("ping_info_imported_msg", lang, added=added),
+                parent=root,
+            )
+        else:
+            messagebox.showinfo(
+                t("ping_info_imported_title", lang),
+                t("ping_info_no_conf_msg", lang),
+                parent=root,
+            )
+
+    def _on_import_conf_dir() -> None:
+        dir_path = filedialog.askdirectory(
+            parent=root,
+            title=t("ping_browse_dir_title", lang),
+        )
+        if not dir_path:
+            return
+        parsed_list = parse_conf_files_in_dir(dir_path)
+        added = _add_servers_unique(parsed_list)
+        if added > 0:
+            messagebox.showinfo(
+                t("ping_info_imported_title", lang),
+                t("ping_info_imported_msg", lang, added=added),
+                parent=root,
+            )
+        else:
+            messagebox.showinfo(
+                t("ping_info_imported_title", lang),
+                t("ping_info_no_conf_msg", lang),
+                parent=root,
+            )
+
+    def _on_remove_servers() -> None:
+        sel = srv_tree.selection()
+        if not sel:
+            return
+        indices = sorted({int(i) for i in sel}, reverse=True)
+        for idx in indices:
+            if 0 <= idx < len(current_servers):
+                removed = current_servers.pop(idx)
+                last_results.pop(_srv_key(removed), None)
+        on_save_servers(list(current_servers))
+        _render_servers()
+
+    def _on_ping_all_servers() -> None:
+        if not current_servers:
+            messagebox.showinfo(t("app_title", lang), t("ping_no_servers_msg", lang), parent=root)
+            return
+        snapshot = list(current_servers)
+        ping_all_btn.configure(state=tk.DISABLED)
+        status_var.set(t("ping_status_testing_servers", lang, count=len(snapshot)))
+
+        def _worker() -> None:
+            results = measure_servers_parallel(snapshot, count=3)
+
+            def _apply() -> None:
+                if not alive[0]:
+                    return
+                for res in results:
+                    last_results[_srv_key(res.server)] = res
+                current_servers.sort(
+                    key=lambda s: (
+                        1 if (r := last_results.get(_srv_key(s))) is None or r.avg_ms is None else 0,
+                        (r.avg_ms if (r := last_results.get(_srv_key(s))) and r.avg_ms is not None else float("inf")),
+                        s.name.lower(),
+                    )
+                )
+                _render_servers()
+                ping_all_btn.configure(state=tk.NORMAL)
+                status_var.set(t("ping_status_done", lang))
+
+            _safe_after(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    ttk.Button(add_row, text=t("ping_btn_add_server", lang), command=_on_add_server).pack(side=tk.LEFT)
+    addr_entry.bind("<Return>", lambda _e: _on_add_server())
+    name_entry.bind("<Return>", lambda _e: _on_add_server())
+    srv_tree.bind("<Delete>", lambda _e: _on_remove_servers())
+
+    ttk.Button(srv_tools, text=t("ping_btn_import_conf", lang), command=_on_import_conf_files).pack(
+        side=tk.LEFT, padx=(0, 6)
+    )
+    ttk.Button(srv_tools, text=t("ping_btn_import_dir", lang), command=_on_import_conf_dir).pack(
+        side=tk.LEFT, padx=(0, 6)
+    )
+    ttk.Button(srv_tools, text=t("ping_btn_remove_server", lang), command=_on_remove_servers).pack(
+        side=tk.LEFT
+    )
+    ping_all_btn = ttk.Button(
+        srv_tools,
+        text=t("ping_btn_test_all", lang),
+        command=_on_ping_all_servers,
+    )
+    ping_all_btn.pack(side=tk.RIGHT)
+
+    _render_servers()
+
+    # Нижняя панель
+    bottom = ttk.Frame(root, padding=(12, 6, 12, 12))
+    bottom.pack(fill=tk.X)
+
+    ttk.Label(bottom, textvariable=status_var, foreground="#475569").pack(side=tk.LEFT)
+
+    def _close() -> None:
+        alive[0] = False
+        root.destroy()
+
+    ttk.Button(bottom, text=t("ping_btn_close", lang), command=_close).pack(side=tk.RIGHT)
+    root.protocol("WM_DELETE_WINDOW", _close)
+    root.lift()
+    root.focus_force()
+    root.mainloop()

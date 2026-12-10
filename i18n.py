@@ -43,6 +43,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Системный трей
         "tray_tooltip": "AmneziaVPN Exclusion Watcher",
         "tray_vpn_apps": "Приложения через VPN...",
+        "tray_ping_test": "Тест пинга серверов...",
         "tray_scan_now": "Проверить сейчас",
         "tray_scan_initial": "Найти установленные игры и лаунчеры",
         "tray_autostart": "Автозапуск с Windows",
@@ -126,11 +127,59 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Убрано из обхода AmneziaVPN: {removed} (теперь идут через VPN).\n"
             "Всего в списке обхода: {total}."
         ),
+        # Тест пинга серверов
+        "ping_title": "AmneziaVPN — тест пинга серверов",
+        "ping_tab_current": "Текущий VPN",
+        "ping_tab_servers": "Мои серверы / .conf",
+        "ping_current_desc": (
+            "Подключитесь к локации в AmneziaVPN и нажмите «Проверить текущий VPN». "
+            "Переключите страну и нажмите снова — таблица сохранит результаты для сравнения пинга."
+        ),
+        "ping_btn_test_current": "Проверить текущий VPN",
+        "ping_btn_clear_history": "Очистить историю",
+        "ping_status_idle": "Готово к проверке.",
+        "ping_status_testing_current": "Измеряю задержку и определяю локацию...",
+        "ping_status_testing_servers": "Проверяю серверы ({count})...",
+        "ping_status_done": "Проверка завершена.",
+        "ping_col_time": "Время",
+        "ping_col_location": "Страна / Город",
+        "ping_col_ip": "IP",
+        "ping_col_avg": "Средний",
+        "ping_col_server": "Сервер",
+        "ping_col_address": "Адрес",
+        "ping_col_ping": "Пинг",
+        "ping_col_min": "Мин",
+        "ping_col_loss": "Потери",
+        "ping_col_method": "Метод",
+        "ping_unreachable": "Недоступен",
+        "ping_servers_desc": (
+            "Добавьте IP/домен, ссылку vless:// или импортируйте .conf файлы AmneziaWG "
+            "(из раздела «Файлы конфигурации» в Amnezia Premium) для параллельного замера до серверов."
+        ),
+        "ping_lbl_name": "Название:",
+        "ping_lbl_addr": "Адрес / vless://:",
+        "ping_addr_hint": "Пример: Germany + 1.2.3.4:51820 или вставьте vless://...",
+        "ping_btn_add_server": "Добавить",
+        "ping_btn_import_conf": "Импорт .conf...",
+        "ping_btn_import_dir": "Импорт папки...",
+        "ping_btn_remove_server": "Удалить выбранное",
+        "ping_btn_test_all": "Проверить все",
+        "ping_browse_conf_title": "Выберите .conf файлы AmneziaWG / WireGuard",
+        "ping_browse_dir_title": "Выберите папку с .conf файлами",
+        "ping_filter_conf": "Файлы конфигурации",
+        "ping_warn_bad_server_title": "Некорректный адрес",
+        "ping_warn_bad_server_msg": "Укажите корректный IP, IP:порт, домен или ссылку vless://.",
+        "ping_info_imported_title": "Импорт завершён",
+        "ping_info_imported_msg": "Добавлено серверов: {added}.",
+        "ping_info_no_conf_msg": "Новых .conf серверов не найдено.",
+        "ping_no_servers_msg": "Сначала добавьте хотя бы один сервер или импортируйте .conf.",
+        "ping_btn_close": "Закрыть",
     },
     "en": {
         # System Tray
         "tray_tooltip": "AmneziaVPN Exclusion Watcher",
         "tray_vpn_apps": "Apps via VPN...",
+        "tray_ping_test": "Server Ping Test...",
         "tray_scan_now": "Check Now",
         "tray_scan_initial": "Find Installed Games & Launchers",
         "tray_autostart": "Start with Windows",
@@ -214,6 +263,53 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Removed from AmneziaVPN bypass: {removed} (now routed through VPN).\n"
             "Total in bypass list: {total}."
         ),
+        # Server Ping Test
+        "ping_title": "AmneziaVPN — Server Ping Test",
+        "ping_tab_current": "Current VPN",
+        "ping_tab_servers": "My Servers / .conf",
+        "ping_current_desc": (
+            "Connect to a location in AmneziaVPN and click «Test Current VPN». "
+            "Switch countries and test again — the table keeps history so you can compare latency."
+        ),
+        "ping_btn_test_current": "Test Current VPN",
+        "ping_btn_clear_history": "Clear History",
+        "ping_status_idle": "Ready.",
+        "ping_status_testing_current": "Measuring latency and detecting location...",
+        "ping_status_testing_servers": "Pinging {count} server(s)...",
+        "ping_status_done": "Completed.",
+        "ping_col_time": "Time",
+        "ping_col_location": "Country / City",
+        "ping_col_ip": "IP",
+        "ping_col_avg": "Avg",
+        "ping_col_server": "Server",
+        "ping_col_address": "Address",
+        "ping_col_ping": "Ping",
+        "ping_col_min": "Min",
+        "ping_col_loss": "Loss",
+        "ping_col_method": "Method",
+        "ping_unreachable": "Unreachable",
+        "ping_servers_desc": (
+            "Add an IP/domain, vless:// link, or import AmneziaWG .conf files "
+            "(from Amnezia Premium «Configuration files») to ping servers in parallel."
+        ),
+        "ping_lbl_name": "Name:",
+        "ping_lbl_addr": "Address / vless://:",
+        "ping_addr_hint": "Example: Germany + 1.2.3.4:51820 or paste vless://...",
+        "ping_btn_add_server": "Add",
+        "ping_btn_import_conf": "Import .conf...",
+        "ping_btn_import_dir": "Import Folder...",
+        "ping_btn_remove_server": "Remove Selected",
+        "ping_btn_test_all": "Ping All Servers",
+        "ping_browse_conf_title": "Select AmneziaWG / WireGuard .conf files",
+        "ping_browse_dir_title": "Select folder with .conf files",
+        "ping_filter_conf": "Configuration files",
+        "ping_warn_bad_server_title": "Invalid Address",
+        "ping_warn_bad_server_msg": "Enter a valid IP, IP:port, domain, or vless:// link.",
+        "ping_info_imported_title": "Import Complete",
+        "ping_info_imported_msg": "Imported servers: {added}.",
+        "ping_info_no_conf_msg": "No new .conf servers found.",
+        "ping_no_servers_msg": "Add at least one server or import .conf files first.",
+        "ping_btn_close": "Close",
     },
 }
 

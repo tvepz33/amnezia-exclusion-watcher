@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import string
 import tempfile
+import threading
 import unittest
 import winreg
 from pathlib import Path
@@ -15,6 +17,14 @@ import amnezia_registry
 import autostart
 import i18n
 from amnezia_registry import decode_except_apps, encode_except_apps, read_except_apps
+from ping_tester import (
+    PingServer,
+    icmp_ping,
+    parse_conf_file,
+    parse_conf_files_in_dir,
+    parse_server_input,
+    tcp_ping,
+)
 from scanner import (
     discover_default_watch_dirs,
     discover_steam_libraries,
@@ -426,6 +436,72 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertEqual(i18n.normalize_lang(" En "), "en")
         self.assertIn(i18n.detect_system_language(), ("ru", "en"))
         self.assertIn(i18n.normalize_lang(None), ("ru", "en"))
+
+    def test_parse_server_input_variants(self) -> None:
+        self.assertEqual(parse_server_input("NL", "1.2.3.4"), PingServer("NL", "1.2.3.4", None))
+        self.assertEqual(parse_server_input("", "1.2.3.4:51820"), PingServer("1.2.3.4", "1.2.3.4", 51820))
+        self.assertEqual(
+            parse_server_input("", "[2001:db8::1]:443"),
+            PingServer("2001:db8::1", "2001:db8::1", 443),
+        )
+        self.assertEqual(
+            parse_server_input("", "vless://uuid@example.com:443?security=reality#Germany%201"),
+            PingServer("Germany 1", "example.com", 443),
+        )
+        self.assertIsNone(parse_server_input("bad", ""))
+        self.assertIsNone(parse_server_input("bad", "bad host"))
+        self.assertIsNone(parse_server_input("bad", "1.2.3.4:99999"))
+
+    def test_parse_conf_file_and_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf1 = root / "Netherlands.conf"
+            conf1.write_text("[Interface]\nPrivateKey=abc\n[Peer]\nEndpoint = 198.51.100.10:51820\n", encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            conf2 = sub / "Finland.conf"
+            conf2.write_text("[Peer]\nEndpoint=fi.example.com:45678\n", encoding="utf-8")
+
+            s1 = parse_conf_file(conf1)
+            self.assertEqual(s1, PingServer("Netherlands", "198.51.100.10", 51820))
+
+            found = parse_conf_files_in_dir(root)
+            self.assertEqual(
+                {(s.name, s.host, s.port) for s in found},
+                {
+                    ("Netherlands", "198.51.100.10", 51820),
+                    ("Finland", "fi.example.com", 45678),
+                },
+            )
+
+    def test_tcp_and_icmp_ping_localhost(self) -> None:
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        port = srv_sock.getsockname()[1]
+
+        def _accept_loop() -> None:
+            for _ in range(3):
+                try:
+                    conn, _ = srv_sock.accept()
+                    conn.close()
+                except OSError:
+                    break
+
+        t = threading.Thread(target=_accept_loop, daemon=True)
+        t.start()
+        try:
+            avg_ms, min_ms, loss_pct, err = tcp_ping("127.0.0.1", port, count=2, timeout_s=2.0)
+            self.assertIsNotNone(avg_ms, err)
+            self.assertIsNotNone(min_ms)
+            self.assertEqual(loss_pct, 0)
+        finally:
+            srv_sock.close()
+
+        icmp_avg, icmp_min, icmp_loss, icmp_err = icmp_ping("127.0.0.1", count=1, timeout_ms=1500)
+        self.assertIsNotNone(icmp_avg, icmp_err)
+        self.assertIsNotNone(icmp_min)
+        self.assertEqual(icmp_loss, 0)
 
 
 if __name__ == "__main__":

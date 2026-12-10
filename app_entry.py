@@ -22,6 +22,7 @@ import pystray
 from amnezia_registry import DEFAULT_AMNEZIA_EXE, read_except_apps, update_except_apps
 from autostart import is_autostart_enabled, set_autostart
 from i18n import detect_system_language, normalize_lang, t
+from ping_tester import PingServer
 from scanner import (
     Candidate,
     discover_amnezia_exe,
@@ -38,6 +39,7 @@ from ui import (
     ask_first_run_setup,
     ask_user_confirmation,
     manage_vpn_apps_dialog,
+    ping_tester_dialog,
     show_info,
 )
 
@@ -149,6 +151,7 @@ def build_default_config() -> dict:
         "protected_keywords": [],
         "protected_path_substrings": list(DEFAULT_PROTECTED_PATH_SUBSTRINGS),
         "noise_regex": DEFAULT_NOISE_REGEX,
+        "ping_servers": [],
     }
 
 
@@ -581,6 +584,32 @@ def _open_vpn_apps_manager(
     show_info(t("app_title", lang), t("vpn_apps_saved_msg", lang))
 
 
+def _open_ping_tester(
+    logger: logging.Logger,
+    override_lang: str | None = None,
+) -> None:
+    """Открыть окно тестирования пинга серверов."""
+    cfg = ensure_config(logger)
+    if override_lang:
+        cfg["language"] = normalize_lang(override_lang)
+    lang = get_config_language(cfg)
+
+    servers: list[PingServer] = []
+    for raw in cfg.get("ping_servers", []):
+        if isinstance(raw, dict):
+            srv = PingServer.from_dict(raw)
+            if srv is not None:
+                servers.append(srv)
+
+    def _save_servers(updated: list[PingServer]) -> None:
+        latest_cfg = ensure_config(logger)
+        latest_cfg["ping_servers"] = [s.to_dict() for s in updated]
+        save_config(latest_cfg)
+        logger.info("Сохранено серверов для пинга: %d", len(updated))
+
+    ping_tester_dialog(servers, _save_servers, lang=lang)
+
+
 def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> None:
     current_lang = [get_config_language(cfg)]
     mutex = acquire_single_instance_mutex()
@@ -742,6 +771,9 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         def _on_manage_vpn_apps(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             ui_queue.put(lambda: _open_vpn_apps_manager(logger, override_lang=current_lang[0]))
 
+        def _on_ping_test(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            ui_queue.put(lambda: _open_ping_tester(logger, override_lang=current_lang[0]))
+
         def _on_scan_now(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             with flag_lock:
                 manual_scan_flag["requested"] = True
@@ -799,6 +831,10 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 lambda _i: t("tray_vpn_apps", current_lang[0]),
                 _on_manage_vpn_apps,
                 default=True,
+            ),
+            pystray.MenuItem(
+                lambda _i: t("tray_ping_test", current_lang[0]),
+                _on_ping_test,
             ),
             pystray.MenuItem(
                 lambda _i: t("tray_scan_now", current_lang[0]),
@@ -888,6 +924,11 @@ def main() -> None:
         help="Открыть окно управления приложениями, работающими через VPN",
     )
     parser.add_argument(
+        "--ping",
+        action="store_true",
+        help="Открыть окно тестирования пинга серверов",
+    )
+    parser.add_argument(
         "--lang",
         choices=["ru", "en"],
         default=None,
@@ -908,6 +949,9 @@ def main() -> None:
         return
     if args.vpn_apps:
         _open_vpn_apps_manager(logger, override_lang=args.lang)
+        return
+    if args.ping:
+        _open_ping_tester(logger, override_lang=args.lang)
         return
     run_tray_app(cfg, logger, background_mode=args.background)
 
