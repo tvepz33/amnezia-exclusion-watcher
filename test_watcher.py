@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -16,15 +17,38 @@ from unittest import mock
 import amnezia_registry
 import autostart
 import i18n
+from amnezia_registry import (
+    decode_except_apps,
+    encode_except_apps,
+    list_backups,
+    read_except_apps,
+    restore_except_apps_from_backup,
+)
 from app_entry import build_theme_submenu
-from amnezia_registry import decode_except_apps, encode_except_apps, read_except_apps
 from ping_tester import (
+    GAMING_PRESET_SERVERS,
+    CurrentVpnProbe,
     PingServer,
+    calc_jitter,
     icmp_ping,
+    icmp_ping_detailed,
     parse_conf_file,
     parse_conf_files_in_dir,
     parse_server_input,
     tcp_ping,
+    tcp_ping_detailed,
+)
+from win_utils import (
+    AmneziaStatus,
+    UpdateInfo,
+    check_github_update,
+    export_profile,
+    get_amnezia_status,
+    import_profile,
+    is_fullscreen_app_active,
+    is_version_newer,
+    list_running_apps,
+    parse_semver,
 )
 from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, get_theme, normalize_theme
 from ui import MainAppWindow
@@ -529,20 +553,194 @@ class TestAmneziaWatcher(unittest.TestCase):
             item(None)  # type: ignore[arg-type]
         self.assertEqual(picked, ["amnezia", "cyber", "fluent"])
 
+    def test_win_utils_semver_and_update_checker(self) -> None:
+        self.assertEqual(parse_semver("v1.5.0"), (1, 5, 0))
+        self.assertTrue(is_version_newer("v1.5.0", "1.4.0"))
+        self.assertFalse(is_version_newer("1.4.0", "1.5.0"))
+        self.assertFalse(is_version_newer("v1.4.0", "1.4.0"))
+
+        payload = json.dumps(
+            {
+                "tag_name": "v1.6.0",
+                "html_url": "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/tag/v1.6.0",
+                "body": "Release notes",
+                "assets": [
+                    {
+                        "name": "AmneziaExclusionWatcher.exe",
+                        "browser_download_url": "https://example.com/AmneziaExclusionWatcher.exe",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        fake_resp = mock.MagicMock()
+        fake_resp.read.return_value = payload
+        fake_resp.__enter__.return_value = fake_resp
+        with mock.patch("win_utils.urllib.request.urlopen", return_value=fake_resp):
+            info = check_github_update(current_version="1.5.0")
+
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.latest_version, "1.6.0")
+        self.assertTrue(info.is_newer)
+        self.assertTrue(info.download_url.endswith(".exe"))
+
+        with mock.patch("win_utils.urllib.request.urlopen", side_effect=OSError("offline")):
+            self.assertIsNone(check_github_update(current_version="1.5.0"))
+
+    def test_win_utils_fullscreen_status_and_running_apps(self) -> None:
+        fs = is_fullscreen_app_active()
+        self.assertIsInstance(fs, bool)
+        status = get_amnezia_status()
+        self.assertIsInstance(status, AmneziaStatus)
+        self.assertIsInstance(status.tunnel_active, bool)
+        apps = list_running_apps()
+        self.assertIsInstance(apps, list)
+        for app in apps:
+            self.assertTrue(app.exe_path.lower().endswith(".exe"))
+            self.assertTrue(app.window_title)
+
+    def test_win_utils_profile_export_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "profile.json"
+            cfg = {
+                "language": "en",
+                "theme": "fluent",
+                "poll_interval_seconds": 1800,
+                "dnd_fullscreen": True,
+                "secret_ignored_field": "skip",
+            }
+            except_apps = [
+                {"appName": "game.exe", "appPath": "D:/Games/game.exe", "packageName": ""}
+            ]
+            ignored = [r"D:\Temp\noise.exe"]
+            export_profile(p, cfg, except_apps, ignored)
+
+            imported = import_profile(p)
+            self.assertEqual(imported["config"]["language"], "en")
+            self.assertEqual(imported["config"]["theme"], "fluent")
+            self.assertNotIn("secret_ignored_field", imported["config"])
+            self.assertEqual(len(imported["except_apps"]), 1)
+            self.assertEqual(imported["ignored_exes"], ignored)
+
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"no_config": true}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                import_profile(bad)
+
+    def test_registry_timestamped_backup_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            sample = [{"appName": "cs2.exe", "appPath": "F:/Steam/cs2.exe", "packageName": ""}]
+            with mock.patch("amnezia_registry.datetime") as dt_mock:
+                for i in range(5):
+                    dt_mock.now.return_value.strftime.return_value = f"20261211_12000{i}"
+                    amnezia_registry._write_backup(bdir, sample, keep_history=3)
+                    os.utime(bdir / f"except_apps_20261211_12000{i}.json", (1000 + i, 1000 + i))
+
+            backups = list_backups(bdir)
+            dated = [p for p in backups if p.name != "except_apps_backup.json"]
+            self.assertEqual(len(dated), 3)
+
+            written: list[list[dict]] = []
+            with (
+                mock.patch("amnezia_registry.read_except_apps", return_value=[]),
+                mock.patch("amnezia_registry._stop_amnezia_ui", return_value=False),
+                mock.patch(
+                    "amnezia_registry._write_except_apps_to_registry",
+                    side_effect=lambda apps: written.append(apps),
+                ),
+            ):
+                count = restore_except_apps_from_backup(
+                    dated[0], backup_dir=bdir, restart_amnezia=False
+                )
+            self.assertEqual(count, 1)
+            self.assertEqual(written[0][0]["appName"], "cs2.exe")
+
+            bad_backup = Path(tmp) / "bad_backup.json"
+            bad_backup.write_text('{"not": "a list"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                restore_except_apps_from_backup(bad_backup, restart_amnezia=False)
+
+    def test_ping_jitter_presets_and_probe_roundtrip(self) -> None:
+        self.assertIsNone(calc_jitter([]))
+        self.assertEqual(calc_jitter([12.5]), 0.0)
+        self.assertEqual(calc_jitter([10.0, 14.0, 12.0]), 3.0)
+        self.assertGreaterEqual(len(GAMING_PRESET_SERVERS), 5)
+
+        probe = CurrentVpnProbe(
+            timestamp="21:15:00",
+            location="Germany, Frankfurt",
+            ip="198.51.100.2",
+            avg_ms=42.5,
+            targets={"Cloudflare": 40.0, "Google": 45.0},
+            jitter_ms=2.3,
+        )
+        restored = CurrentVpnProbe.from_dict(probe.to_dict())
+        self.assertEqual(restored, probe)
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        port = srv_sock.getsockname()[1]
+
+        def _accept_loop() -> None:
+            for _ in range(3):
+                try:
+                    conn, _ = srv_sock.accept()
+                    conn.close()
+                except OSError:
+                    break
+
+        th = threading.Thread(target=_accept_loop, daemon=True)
+        th.start()
+        try:
+            avg_ms, min_ms, jitter_ms, loss_pct, err = tcp_ping_detailed("127.0.0.1", port, count=3, timeout_s=2.0)
+            self.assertIsNotNone(avg_ms, err)
+            self.assertIsNotNone(min_ms)
+            self.assertIsNotNone(jitter_ms)
+            self.assertEqual(loss_pct, 0)
+        finally:
+            srv_sock.close()
+
+        icmp_avg, _, icmp_jit, icmp_loss, icmp_err = icmp_ping_detailed("127.0.0.1", count=2, timeout_ms=1500)
+        self.assertIsNotNone(icmp_avg, icmp_err)
+        self.assertIsNotNone(icmp_jit)
+        self.assertEqual(icmp_loss, 0)
+
     def test_main_window_instantiation_and_tab_switching(self) -> None:
         lang_changes: list[str] = []
         theme_changes: list[str] = []
         snapshot = {
             "lang": "ru",
             "theme": "cyber",
-            "bypass_count": 42,
+            "except_apps": [
+                {"appName": "cs2.exe", "appPath": "F:/Steam/steamapps/common/CS/cs2.exe", "packageName": ""}
+            ],
+            "bypass_count": 1,
             "vpn_exes": ["chrome.exe", "telegram.exe", "discord.exe"],
             "vpn_keywords": ["spotify"],
             "ping_servers": [{"name": "Test", "host": "1.1.1.1", "port": 443}],
+            "ping_history": [
+                {
+                    "timestamp": "12:00:00",
+                    "location": "Germany",
+                    "ip": "1.2.3.4",
+                    "avg_ms": 38.0,
+                    "jitter_ms": 1.5,
+                    "targets": {"Cloudflare": 38.0},
+                }
+            ],
+            "watch_dirs": [r"C:\Games"],
+            "ignored_exes": [r"C:\Games\ignored.exe"],
             "poll_interval_seconds": 3600,
             "auto_remove_deleted": True,
             "restart_on_auto_remove": False,
+            "dnd_fullscreen": True,
+            "check_updates": True,
             "autostart_enabled": True,
+            "pending_count": 2,
+            "amnezia_status": AmneziaStatus(True, True, True, "AmneziaWG"),
         }
         win = MainAppWindow(
             get_snapshot=lambda: snapshot,
@@ -559,10 +757,14 @@ class TestAmneziaWatcher(unittest.TestCase):
             start_hidden=True,
         )
         try:
-            self.assertEqual(win.tab_count(), 4)
-            for idx in range(4):
+            self.assertEqual(win.tab_count(), 5)
+            for idx in range(5):
                 win.select_tab(idx)
                 self.assertEqual(win.active_tab_index, idx)
+
+            win.set_update_info(
+                UpdateInfo("1.5.0", "1.6.0", True, "https://example.com/rel", "https://example.com/dl.exe", "")
+            )
 
             for theme_key in ("amnezia", "fluent", "cyber"):
                 win.set_theme(theme_key, notify_callback=True)
@@ -572,6 +774,7 @@ class TestAmneziaWatcher(unittest.TestCase):
             win.set_language("en", notify_callback=True)
             self.assertEqual(win.lang, "en")
             self.assertEqual(win.get_tab_title(0), "Home")
+            self.assertEqual(win.get_tab_title(1), "Bypass List")
             self.assertEqual(lang_changes[-1], "en")
 
             win.set_language("ru", notify_callback=False)

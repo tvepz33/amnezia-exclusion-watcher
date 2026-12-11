@@ -108,6 +108,7 @@ class PingResult:
     loss_pct: int
     method: str
     error: str = ""
+    jitter_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,70 @@ class CurrentVpnProbe:
     ip: str
     avg_ms: float | None
     targets: dict[str, float | None]
+    jitter_ms: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "timestamp": self.timestamp,
+            "location": self.location,
+            "ip": self.ip,
+            "avg_ms": self.avg_ms,
+            "jitter_ms": self.jitter_ms,
+            "targets": dict(self.targets),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> CurrentVpnProbe | None:
+        if not isinstance(data, dict):
+            return None
+        ts = str(data.get("timestamp", "")).strip()
+        if not ts:
+            return None
+        loc = str(data.get("location", "—")).strip() or "—"
+        ip = str(data.get("ip", "—")).strip() or "—"
+
+        def _opt_float(val: object) -> float | None:
+            if val is None:
+                return None
+            try:
+                return float(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return None
+
+        raw_targets = data.get("targets", {})
+        targets: dict[str, float | None] = {}
+        if isinstance(raw_targets, dict):
+            for k, v in raw_targets.items():
+                targets[str(k)] = _opt_float(v)
+
+        return cls(
+            timestamp=ts,
+            location=loc,
+            ip=ip,
+            avg_ms=_opt_float(data.get("avg_ms")),
+            targets=targets,
+            jitter_ms=_opt_float(data.get("jitter_ms")),
+        )
+
+
+GAMING_PRESET_SERVERS: list[PingServer] = [
+    PingServer("Frankfurt (DE)", "ec2.eu-central-1.amazonaws.com", 443),
+    PingServer("Stockholm (SE)", "ec2.eu-north-1.amazonaws.com", 443),
+    PingServer("Helsinki (FI)", "hel1-speed.hetzner.com", 443),
+    PingServer("London (UK)", "ec2.eu-west-2.amazonaws.com", 443),
+    PingServer("Paris (FR)", "ec2.eu-west-3.amazonaws.com", 443),
+    PingServer("US East (VA)", "ec2.us-east-1.amazonaws.com", 443),
+]
+
+
+def calc_jitter(rtts: list[float]) -> float | None:
+    """Вычислить средний jitter (среднюю разницу соседних задержек RTT в мс)."""
+    if not rtts:
+        return None
+    if len(rtts) == 1:
+        return 0.0
+    diffs = [abs(b - a) for a, b in zip(rtts, rtts[1:])]
+    return round(sum(diffs) / len(diffs), 1)
 
 
 def parse_server_input(name: str, address: str) -> PingServer | None:
@@ -204,21 +269,21 @@ def parse_conf_files_in_dir(directory: str | Path) -> list[PingServer]:
     return servers
 
 
-def icmp_ping(
+def icmp_ping_detailed(
     host: str,
-    count: int = 3,
+    count: int = 4,
     timeout_ms: int = 2000,
-) -> tuple[float | None, float | None, int, str]:
-    """Выполнить нативный Windows ICMP ping без запуска консольных процессов."""
+) -> tuple[float | None, float | None, float | None, int, str]:
+    """Нативный Windows ICMP ping с расчётом avg, min, jitter и loss%."""
     try:
         ip = socket.gethostbyname(host)
         addr_int = struct.unpack("<I", socket.inet_aton(ip))[0]
     except OSError as exc:
-        return None, None, 100, str(exc)
+        return None, None, None, 100, str(exc)
 
     handle = _iphlpapi.IcmpCreateFile()
     if not handle or handle == wintypes.HANDLE(-1).value:
-        return None, None, 100, "IcmpCreateFile failed"
+        return None, None, None, 100, "IcmpCreateFile failed"
 
     payload = b"amnezia-ping-test"
     buf_size = ctypes.sizeof(_ICMP_ECHO_REPLY) + len(payload) + 32
@@ -256,17 +321,27 @@ def icmp_ping(
     loss_pct = round((total - len(rtts)) * 100 / total)
     if not rtts:
         err = f"ICMP status {last_status}" if last_status else "timeout"
-        return None, None, 100, err
-    return round(sum(rtts) / len(rtts), 1), round(min(rtts), 1), loss_pct, ""
+        return None, None, None, 100, err
+    return round(sum(rtts) / len(rtts), 1), round(min(rtts), 1), calc_jitter(rtts), loss_pct, ""
 
 
-def tcp_ping(
+def icmp_ping(
+    host: str,
+    count: int = 3,
+    timeout_ms: int = 2000,
+) -> tuple[float | None, float | None, int, str]:
+    """Выполнить нативный Windows ICMP ping без запуска консольных процессов."""
+    avg_ms, min_ms, _, loss_pct, err = icmp_ping_detailed(host, count=count, timeout_ms=timeout_ms)
+    return avg_ms, min_ms, loss_pct, err
+
+
+def tcp_ping_detailed(
     host: str,
     port: int,
-    count: int = 3,
+    count: int = 4,
     timeout_s: float = 2.0,
-) -> tuple[float | None, float | None, int, str]:
-    """Измерить задержку TCP handshake до host:port."""
+) -> tuple[float | None, float | None, float | None, int, str]:
+    """Измерить задержку TCP handshake до host:port с расчётом jitter."""
     rtts: list[float] = []
     last_err = ""
     total = max(1, count)
@@ -282,29 +357,40 @@ def tcp_ping(
 
     loss_pct = round((total - len(rtts)) * 100 / total)
     if not rtts:
-        return None, None, 100, last_err or "timeout"
-    return round(sum(rtts) / len(rtts), 1), round(min(rtts), 1), loss_pct, ""
+        return None, None, None, 100, last_err or "timeout"
+    return round(sum(rtts) / len(rtts), 1), round(min(rtts), 1), calc_jitter(rtts), loss_pct, ""
 
 
-def measure_server(server: PingServer, count: int = 3) -> PingResult:
-    """Измерить задержку до сервера, автоматически выбирая лучший метод (ICMP / TCP)."""
+def tcp_ping(
+    host: str,
+    port: int,
+    count: int = 3,
+    timeout_s: float = 2.0,
+) -> tuple[float | None, float | None, int, str]:
+    """Измерить задержку TCP handshake до host:port."""
+    avg_ms, min_ms, _, loss_pct, err = tcp_ping_detailed(host, port, count=count, timeout_s=timeout_s)
+    return avg_ms, min_ms, loss_pct, err
+
+
+def measure_server(server: PingServer, count: int = 4) -> PingResult:
+    """Измерить задержку и jitter до сервера, автоматически выбирая лучший метод (ICMP / TCP)."""
     if server.port in TCP_FIRST_PORTS:
-        avg_ms, min_ms, loss_pct, err = tcp_ping(server.host, server.port, count=count)
+        avg_ms, min_ms, jitter_ms, loss_pct, err = tcp_ping_detailed(server.host, server.port, count=count)
         if avg_ms is not None:
-            return PingResult(server, avg_ms, min_ms, loss_pct, "TCP")
-        icmp_avg, icmp_min, icmp_loss, icmp_err = icmp_ping(server.host, count=count)
+            return PingResult(server, avg_ms, min_ms, loss_pct, "TCP", jitter_ms=jitter_ms)
+        icmp_avg, icmp_min, icmp_jit, icmp_loss, icmp_err = icmp_ping_detailed(server.host, count=count)
         if icmp_avg is not None:
-            return PingResult(server, icmp_avg, icmp_min, icmp_loss, "ICMP")
+            return PingResult(server, icmp_avg, icmp_min, icmp_loss, "ICMP", jitter_ms=icmp_jit)
         return PingResult(server, None, None, 100, "TCP", err or icmp_err)
 
-    avg_ms, min_ms, loss_pct, err = icmp_ping(server.host, count=count)
+    avg_ms, min_ms, jitter_ms, loss_pct, err = icmp_ping_detailed(server.host, count=count)
     if avg_ms is not None:
-        return PingResult(server, avg_ms, min_ms, loss_pct, "ICMP")
+        return PingResult(server, avg_ms, min_ms, loss_pct, "ICMP", jitter_ms=jitter_ms)
 
     if server.port is not None:
-        tcp_avg, tcp_min, tcp_loss, tcp_err = tcp_ping(server.host, server.port, count=count)
+        tcp_avg, tcp_min, tcp_jit, tcp_loss, tcp_err = tcp_ping_detailed(server.host, server.port, count=count)
         if tcp_avg is not None:
-            return PingResult(server, tcp_avg, tcp_min, tcp_loss, "TCP")
+            return PingResult(server, tcp_avg, tcp_min, tcp_loss, "TCP", jitter_ms=tcp_jit)
         return PingResult(server, None, None, 100, "ICMP/TCP", tcp_err or err)
 
     return PingResult(server, None, None, 100, "ICMP", err)
@@ -312,7 +398,7 @@ def measure_server(server: PingServer, count: int = 3) -> PingResult:
 
 def measure_servers_parallel(
     servers: list[PingServer],
-    count: int = 3,
+    count: int = 4,
     max_workers: int = 10,
 ) -> list[PingResult]:
     """Параллельно проверить список серверов и отсортировать от самого быстрого."""
@@ -350,7 +436,7 @@ def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AmneziaExclusionWatcher/1.2"},
+                headers={"User-Agent": "AmneziaExclusionWatcher/1.5"},
             )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -368,21 +454,24 @@ def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
     return "—", "—"
 
 
-def probe_current_vpn(count: int = 3) -> CurrentVpnProbe:
-    """Проверить текущую локацию/IP и задержку до ключевых сервисов через активный VPN."""
+def probe_current_vpn(count: int = 4) -> CurrentVpnProbe:
+    """Проверить текущую локацию/IP, задержку и jitter до ключевых сервисов через активный VPN."""
     targets_result: dict[str, float | None] = {}
+    target_jitters: list[float] = []
     with ThreadPoolExecutor(max_workers=len(CURRENT_VPN_TARGETS) + 1) as pool:
         ip_future = pool.submit(fetch_current_ip_info)
         ping_futures = {
-            pool.submit(tcp_ping, host, port, count): label
+            pool.submit(tcp_ping_detailed, host, port, count): label
             for label, host, port in CURRENT_VPN_TARGETS
         }
         location, ip = ip_future.result()
         for fut in as_completed(ping_futures):
             label = ping_futures[fut]
             try:
-                avg_ms, _, _, _ = fut.result()
+                avg_ms, _, jitter_ms, _, _ = fut.result()
                 targets_result[label] = avg_ms
+                if jitter_ms is not None:
+                    target_jitters.append(jitter_ms)
             except Exception:
                 targets_result[label] = None
 
@@ -392,6 +481,9 @@ def probe_current_vpn(count: int = 3) -> CurrentVpnProbe:
     }
     valid_vals = [v for v in ordered_targets.values() if v is not None]
     overall_avg = round(sum(valid_vals) / len(valid_vals), 1) if valid_vals else None
+    overall_jitter = (
+        round(sum(target_jitters) / len(target_jitters), 1) if target_jitters else None
+    )
 
     return CurrentVpnProbe(
         timestamp=datetime.now().strftime("%H:%M:%S"),
@@ -399,4 +491,5 @@ def probe_current_vpn(count: int = 3) -> CurrentVpnProbe:
         ip=ip,
         avg_ms=overall_avg,
         targets=ordered_targets,
+        jitter_ms=overall_jitter,
     )

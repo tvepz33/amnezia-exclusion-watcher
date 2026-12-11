@@ -8,6 +8,7 @@ import struct
 import subprocess
 import time
 import winreg
+from datetime import datetime
 from pathlib import Path
 
 REG_PATH = r"Software\AmneziaVPN.ORG\AmneziaVPN\Conf"
@@ -64,7 +65,8 @@ def read_except_apps() -> list[dict]:
         return []
 
 
-def _is_amnezia_running() -> bool:
+def is_amnezia_running() -> bool:
+    """Проверить, запущен ли клиент AmneziaVPN.exe."""
     result = subprocess.run(
         ["tasklist", "/FI", "IMAGENAME eq AmneziaVPN.exe", "/NH"],
         capture_output=True,
@@ -75,8 +77,12 @@ def _is_amnezia_running() -> bool:
     return "AmneziaVPN.exe" in result.stdout
 
 
+def _is_amnezia_running() -> bool:
+    return is_amnezia_running()
+
+
 def _stop_amnezia_ui() -> bool:
-    if not _is_amnezia_running():
+    if not is_amnezia_running():
         return False
     subprocess.run(
         ["taskkill", "/IM", "AmneziaVPN.exe", "/F"],
@@ -100,6 +106,118 @@ def _launch_amnezia_ui(amnezia_exe: str) -> None:
         creationflags=flags,
         close_fds=True,
     )
+
+
+def restart_amnezia_ui(amnezia_exe: str = DEFAULT_AMNEZIA_EXE) -> bool:
+    """Перезапустить (или запустить) AmneziaVPN.exe. Возвращает True, если запуск выполнен."""
+    _stop_amnezia_ui()
+    if not os.path.isfile(amnezia_exe):
+        return False
+    _launch_amnezia_ui(amnezia_exe)
+    return True
+
+
+def _write_backup(backup_dir: Path, apps: list[dict], keep_history: int = 15) -> Path:
+    """Сохранить актуальный backup-файл и резервную копию с меткой времени."""
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(apps, ensure_ascii=False, indent=2)
+
+    latest_file = backup_dir / "except_apps_backup.json"
+    latest_file.write_text(payload, encoding="utf-8")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dated_file = backup_dir / f"except_apps_{stamp}.json"
+    dated_file.write_text(payload, encoding="utf-8")
+
+    dated_backups = sorted(
+        (
+            p
+            for p in backup_dir.glob("except_apps_*.json")
+            if p.name != "except_apps_backup.json"
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in dated_backups[max(1, keep_history) :]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return dated_file
+
+
+def list_backups(backup_dir: Path) -> list[Path]:
+    """Вернуть доступные файлы резервных копий ExceptApps от новых к старым."""
+    if not backup_dir.is_dir():
+        return []
+    files = list(backup_dir.glob("except_apps_*.json"))
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def _write_except_apps_to_registry(updated_apps: list[dict]) -> None:
+    encoded = encode_except_apps(updated_apps)
+    if decode_except_apps(encoded) != updated_apps:
+        raise RuntimeError("Ошибка проверки сериализации ExceptApps перед записью")
+
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        REG_PATH,
+        0,
+        winreg.KEY_SET_VALUE | winreg.KEY_READ,
+    ) as key:
+        winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_BINARY, encoded)
+        winreg.SetValueEx(key, "appsSplitTunnelingEnabled", 0, winreg.REG_SZ, "true")
+        winreg.SetValueEx(key, "appsRouteMode", 0, winreg.REG_DWORD, 2)
+
+        read_back, read_type = winreg.QueryValueEx(key, VALUE_NAME)
+        if read_type != winreg.REG_BINARY or len(decode_except_apps(read_back)) != len(updated_apps):
+            raise RuntimeError("Не удалось верифицировать записанный список ExceptApps в реестре")
+
+
+def restore_except_apps_from_backup(
+    backup_file: str | Path,
+    backup_dir: Path | None = None,
+    restart_amnezia: bool = True,
+    amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
+) -> int:
+    """Восстановить список ExceptApps из JSON-бэкапа и вернуть количество записей."""
+    src = Path(backup_file)
+    data = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("Файл резервной копии должен содержать JSON-массив")
+
+    restored: list[dict] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Некорректный элемент в файле резервной копии")
+        raw_path = str(item.get("appPath", "")).strip()
+        if not raw_path:
+            raise ValueError("В элементе резервной копии отсутствует 'appPath'")
+        qt_path = _normalize_qt_path(raw_path)
+        key = qt_path.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        app_name = str(item.get("appName", "")).strip() or os.path.basename(qt_path)
+        pkg_name = str(item.get("packageName", ""))
+        restored.append({"appName": app_name, "appPath": qt_path, "packageName": pkg_name})
+
+    current_apps = read_except_apps()
+    if backup_dir is not None:
+        _write_backup(backup_dir, current_apps)
+
+    was_running = False
+    if restart_amnezia:
+        was_running = _stop_amnezia_ui()
+
+    _write_except_apps_to_registry(restored)
+
+    if restart_amnezia and was_running:
+        _launch_amnezia_ui(amnezia_exe)
+
+    return len(restored)
 
 
 def update_except_apps(
@@ -148,36 +266,14 @@ def update_except_apps(
     if added_count == 0 and removed_count == 0:
         return 0, 0, len(current_apps)
 
-    encoded = encode_except_apps(updated_apps)
-    # Проверка обратимости перед записью в реестр
-    if decode_except_apps(encoded) != updated_apps:
-        raise RuntimeError("Ошибка проверки сериализации ExceptApps перед записью")
-
     if backup_dir is not None:
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        backup_file = backup_dir / "except_apps_backup.json"
-        backup_file.write_text(
-            json.dumps(current_apps, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_backup(backup_dir, current_apps)
 
     was_running = False
     if restart_amnezia:
         was_running = _stop_amnezia_ui()
 
-    with winreg.CreateKeyEx(
-        winreg.HKEY_CURRENT_USER,
-        REG_PATH,
-        0,
-        winreg.KEY_SET_VALUE | winreg.KEY_READ,
-    ) as key:
-        winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_BINARY, encoded)
-        winreg.SetValueEx(key, "appsSplitTunnelingEnabled", 0, winreg.REG_SZ, "true")
-        winreg.SetValueEx(key, "appsRouteMode", 0, winreg.REG_DWORD, 2)
-
-        read_back, read_type = winreg.QueryValueEx(key, VALUE_NAME)
-        if read_type != winreg.REG_BINARY or len(decode_except_apps(read_back)) != len(updated_apps):
-            raise RuntimeError("Не удалось верифицировать записанный список ExceptApps в реестре")
+    _write_except_apps_to_registry(updated_apps)
 
     if restart_amnezia and was_running:
         _launch_amnezia_ui(amnezia_exe)
