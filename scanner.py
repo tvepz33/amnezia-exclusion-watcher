@@ -20,6 +20,91 @@ class Candidate:
     replaces_path: str | None = None
 
 
+@dataclass(frozen=True)
+class CandidateGroup:
+    """Группа .exe файлов, относящихся к одной игре или приложению."""
+
+    group_name: str
+    folder: str
+    candidates: list[Candidate]
+    primary_path: str
+
+
+_GROUP_ROOT_MARKERS = (
+    "\\steamapps\\common\\",
+    "\\xboxgames\\",
+    "\\epic games\\",
+    "\\program files (x86)\\",
+    "\\program files\\",
+    "\\appdata\\local\\programs\\",
+    "\\riot games\\",
+    "\\vkplay\\",
+    "\\games\\lesta\\",
+    "\\gog galaxy\\games\\",
+    "\\rockstar games\\",
+    "\\hoyoplay\\games\\",
+)
+
+_HELPER_NAME_RE = re.compile(
+    r"(?i)(helper|crash|report|cef|webengine|anticheat|easyanticheat|battleye|overlay|patcher|unins|launcher)"
+)
+
+
+def _detect_app_root(exe_path: str) -> tuple[str, str]:
+    """Определить (имя_игры_или_папки, путь_корня_папки) для группировки кандидатов."""
+    norm = normalize_win_path(exe_path)
+    low = norm.lower()
+    for marker in _GROUP_ROOT_MARKERS:
+        pos = low.find(marker)
+        if pos == -1:
+            continue
+        start = pos + len(marker)
+        rest = norm[start:]
+        first_seg = rest.split("\\", 1)[0].strip()
+        if first_seg and not first_seg.lower().endswith(".exe"):
+            root_folder = norm[: start + len(first_seg)]
+            return first_seg, root_folder
+    parent = normalize_win_path(os.path.dirname(norm))
+    name = os.path.basename(parent) or os.path.basename(norm)
+    return name, parent
+
+
+def group_candidates_by_app(candidates: list[Candidate]) -> list[CandidateGroup]:
+    """Сгруппировать найденные .exe по корневой папке игры/программы и выделить главный .exe."""
+    buckets: dict[str, tuple[str, str, list[Candidate]]] = {}
+    for cand in candidates:
+        g_name, g_folder = _detect_app_root(cand.path)
+        key = g_folder.lower()
+        if key not in buckets:
+            buckets[key] = (g_name, g_folder, [])
+        buckets[key][2].append(cand)
+
+    groups: list[CandidateGroup] = []
+    for g_name, g_folder, items in buckets.values():
+        items_sorted = sorted(items, key=lambda c: (0 if c.kind == "updated" else 1, c.name.lower()))
+
+        def _primary_rank(c: Candidate) -> tuple[int, int, str]:
+            is_helper = 1 if _HELPER_NAME_RE.search(c.name) else 0
+            try:
+                size = os.path.getsize(c.path) if os.path.isfile(c.path) else 0
+            except OSError:
+                size = 0
+            return (is_helper, -size, c.name.lower())
+
+        primary = min(items_sorted, key=_primary_rank).path
+        groups.append(
+            CandidateGroup(
+                group_name=g_name,
+                folder=g_folder,
+                candidates=items_sorted,
+                primary_path=primary,
+            )
+        )
+
+    groups.sort(key=lambda g: (0 if any(c.kind == "updated" for c in g.candidates) else 1, g.group_name.lower()))
+    return groups
+
+
 def normalize_win_path(path: str) -> str:
     """Привести путь к нормализованному виду с обратными слэшами."""
     return os.path.normpath(path).replace("/", "\\")
@@ -294,6 +379,91 @@ def discover_epic_install_dirs() -> list[str]:
     return dirs
 
 
+def discover_gog_install_dirs() -> list[str]:
+    """Найти папки игр GOG Galaxy из реестра Windows."""
+    dirs: list[str] = []
+    seen: set[str] = set()
+    reg_paths = (
+        r"SOFTWARE\WOW6432Node\GOG.com\Games",
+        r"SOFTWARE\GOG.com\Games",
+    )
+    for reg_path in reg_paths:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_READ) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    try:
+                        with winreg.OpenKey(root_key, sub, 0, winreg.KEY_READ) as game_key:
+                            val, _ = winreg.QueryValueEx(game_key, "path")
+                            if isinstance(val, str) and val.strip():
+                                norm = normalize_win_path(val.strip())
+                                if os.path.isdir(norm) and norm.lower() not in seen:
+                                    seen.add(norm.lower())
+                                    dirs.append(norm)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return dirs
+
+
+def discover_extra_game_dirs() -> list[str]:
+    """Найти каталоги Xbox, VK Play, Lesta, Wargaming, Rockstar, HoYoPlay и Minecraft-лаунчеров."""
+    candidates: list[str] = []
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    roaming = os.environ.get("APPDATA", "")
+    user_prof = str(Path.home())
+
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        drive_root = f"{letter}:\\"
+        if not os.path.isdir(drive_root):
+            continue
+        for rel in (
+            "XboxGames",
+            "VKPlay",
+            os.path.join("Games", "VKPlay"),
+            os.path.join("Games", "Lesta"),
+            "Lesta",
+            "Wargaming",
+            "Games",
+            "Riot Games",
+        ):
+            p = os.path.join(drive_root, rel)
+            if os.path.isdir(p):
+                candidates.append(p)
+
+    for p in (
+        os.path.join(pf, "Rockstar Games"),
+        os.path.join(pf, "HoYoPlay"),
+        os.path.join(pf86, "HoYoPlay"),
+        os.path.join(local_app, "VKPlay") if local_app else "",
+        os.path.join(local_app, "PrismLauncher") if local_app else "",
+        os.path.join(roaming, "PrismLauncher") if roaming else "",
+        os.path.join(local_app, "ModrinthApp") if local_app else "",
+        os.path.join(local_app, "Programs", "Modrinth App") if local_app else "",
+        os.path.join(user_prof, "curseforge", "minecraft") if user_prof else "",
+    ):
+        if p and os.path.isdir(p):
+            candidates.append(p)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in candidates:
+        norm = normalize_win_path(p)
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
 def discover_default_watch_dirs() -> list[str]:
     """Динамически собрать существующие каталоги игр и программ на текущем ПК."""
     candidates: list[str] = []
@@ -305,6 +475,8 @@ def discover_default_watch_dirs() -> list[str]:
             candidates.append(common_dir)
 
     candidates.extend(discover_epic_install_dirs())
+    candidates.extend(discover_gog_install_dirs())
+    candidates.extend(discover_extra_game_dirs())
 
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -409,6 +581,8 @@ def scan_initial_games_and_launchers(
         steam_root, steam_libs = discover_steam_libraries()
         target_dirs = [os.path.join(lib, "steamapps", "common") for lib in steam_libs]
         target_dirs.extend(discover_epic_install_dirs())
+        target_dirs.extend(discover_gog_install_dirs())
+        target_dirs.extend(discover_extra_game_dirs())
 
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -467,3 +641,81 @@ def scan_initial_games_and_launchers(
 
     candidates.sort(key=lambda c: (c.name.lower(), c.path.lower()))
     return candidates
+
+
+def _default_app_search_dirs() -> list[str]:
+    """Собрать существующие стандартные каталоги установленных программ для профилей."""
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    roaming_app = os.environ.get("APPDATA", "")
+
+    raw_dirs: list[str] = [pf, pf86]
+    if local_app:
+        raw_dirs.extend(
+            [
+                os.path.join(local_app, "Programs"),
+                os.path.join(local_app, "Microsoft", "OneDrive"),
+                os.path.join(local_app, "Medal"),
+                os.path.join(local_app, "Yandex", "YandexDisk2"),
+                os.path.join(local_app, "MEGAsync"),
+                os.path.join(local_app, "CloudMailRu"),
+                os.path.join(local_app, "Disk-O"),
+            ]
+        )
+    if roaming_app:
+        raw_dirs.extend(
+            [
+                os.path.join(roaming_app, "Yandex", "YandexDisk2"),
+                os.path.join(roaming_app, "uTorrent"),
+                os.path.join(roaming_app, "BitTorrent"),
+            ]
+        )
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for d in raw_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        norm = normalize_win_path(d)
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(norm)
+    return result
+
+
+def discover_apps_by_exe_names(
+    target_exe_names: set[str] | frozenset[str],
+    search_dirs: list[str] | None = None,
+    max_depth: int = 4,
+) -> list[str]:
+    """Найти пути к конкретным .exe из заданного списка на текущем ПК."""
+    target_lower = {n.strip().lower() for n in target_exe_names if n and n.strip()}
+    if not target_lower:
+        return []
+
+    dirs_to_scan = _default_app_search_dirs() if search_dirs is None else list(search_dirs)
+    found_map: dict[str, str] = {}
+
+    for root_dir in dirs_to_scan:
+        expanded_dir = os.path.expandvars(root_dir)
+        if not os.path.isdir(expanded_dir):
+            continue
+        root_norm = normalize_win_path(expanded_dir).rstrip("\\")
+        root_depth = root_norm.count("\\")
+
+        for current_root, dirs, files in os.walk(root_norm, onerror=lambda _err: None):
+            cur_norm = normalize_win_path(current_root).rstrip("\\")
+            depth = cur_norm.count("\\") - root_depth
+            if depth >= max_depth:
+                dirs[:] = []
+
+            for fname in files:
+                if fname.lower() not in target_lower:
+                    continue
+                full_path = normalize_win_path(os.path.join(cur_norm, fname))
+                found_map.setdefault(full_path.lower(), full_path)
+
+    return sorted(found_map.values(), key=str.lower)
+

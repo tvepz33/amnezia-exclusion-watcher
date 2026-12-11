@@ -4,28 +4,38 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, Callable
 
 import customtkinter as ctk
 
+from amnezia_registry import SplitTunnelHealth
 from i18n import normalize_lang, t
 from ping_tester import (
     GAMING_PRESET_SERVERS,
     CurrentVpnProbe,
     PingResult,
     PingServer,
+    calc_jitter,
     measure_servers_parallel,
     parse_conf_file,
     parse_conf_files_in_dir,
     parse_server_input,
     probe_current_vpn,
+    single_ping_probe,
 )
-from scanner import Candidate, normalize_win_path, parse_protected_input
+from scanner import (
+    Candidate,
+    find_removed_except_apps,
+    group_candidates_by_app,
+    normalize_win_path,
+    parse_protected_input,
+)
 from themes import (
     DEFAULT_THEME,
     SUPPORTED_THEMES,
@@ -34,10 +44,16 @@ from themes import (
     get_theme,
 )
 from win_utils import (
+    BUILTIN_SCENARIO_KEYS,
+    BUILTIN_SCENARIOS,
+    ActivityEvent,
     AmneziaStatus,
+    NetworkDiagnostics,
     RunningApp,
     UpdateInfo,
     VPN_APP_PRESETS,
+    Win32DropTarget,
+    extract_exe_paths_from_drop,
     list_running_apps,
 )
 
@@ -111,7 +127,7 @@ def _create_pill_group(
     width: int = 0,
     use_secondary: bool = False,
 ) -> tuple[ctk.CTkFrame, dict[str, ctk.CTkButton]]:
-    """Создать контейнер с переключаемыми pill-кнопками вместо CTkSegmentedButton."""
+    """Создать контейнер с переключаемыми pill-кнопками."""
     shell = ctk.CTkFrame(
         parent,
         fg_color=pal.input_bg,
@@ -179,7 +195,7 @@ def ask_user_confirmation(
     parent: tk.Misc | None = None,
     theme: str = DEFAULT_THEME,
 ) -> tuple[str, list[Candidate], list[Candidate], bool]:
-    """Показать окно выбора кандидатов и вернуть (действие, выбранные, невыбранные, перезапуск)."""
+    """Показать сгруппированное по играм/папкам окно выбора кандидатов."""
     lang = normalize_lang(lang)
     pal = get_theme(theme)
     owns_root = parent is None
@@ -197,8 +213,8 @@ def ask_user_confirmation(
         ctk.CTk(fg_color=pal.win_bg) if owns_root else ctk.CTkToplevel(parent, fg_color=pal.win_bg)
     )
     win.title(t("confirm_title", lang))
-    win.geometry("780x500")
-    win.minsize(660, 400)
+    win.geometry("800x530")
+    win.minsize(680, 420)
     if not owns_root and parent is not None:
         try:
             if parent.winfo_viewable():
@@ -213,7 +229,7 @@ def ask_user_confirmation(
         text=t("confirm_header", lang, count=len(candidates)),
         text_color=pal.text_primary,
         font=("Segoe UI", 13),
-        wraplength=730,
+        wraplength=750,
         justify="left",
         anchor="w",
     ).pack(fill="x", padx=16, pady=(14, 8))
@@ -228,36 +244,122 @@ def ask_user_confirmation(
     scroll.pack(fill="both", expand=True, padx=16, pady=4)
 
     vars_and_candidates: list[tuple[tk.BooleanVar, Candidate]] = []
-    for cand in candidates:
-        var = tk.BooleanVar(value=True)
-        vars_and_candidates.append((var, cand))
+    groups = group_candidates_by_app(candidates)
 
-        row = ctk.CTkFrame(scroll, fg_color=pal.row_bg, corner_radius=8)
-        row.pack(fill="x", padx=6, pady=4)
+    for grp in groups:
+        if len(grp.candidates) == 1:
+            cand = grp.candidates[0]
+            var = tk.BooleanVar(value=True)
+            vars_and_candidates.append((var, cand))
 
-        tag = t("tag_updated", lang) if cand.kind == "updated" else t("tag_new", lang)
+            row = ctk.CTkFrame(scroll, fg_color=pal.row_bg, corner_radius=8)
+            row.pack(fill="x", padx=6, pady=4)
+            tag = t("tag_updated", lang) if cand.kind == "updated" else t("tag_new", lang)
+            ctk.CTkCheckBox(
+                row,
+                text=f"{tag}  {cand.name}",
+                variable=var,
+                fg_color=pal.accent,
+                hover_color=pal.accent_hover,
+                checkmark_color=pal.accent_text,
+                text_color=pal.text_primary,
+                font=("Segoe UI", 12, "bold"),
+            ).pack(anchor="w", padx=10, pady=(8, 2))
+            detail_text = t("detail_path", lang, path=cand.path)
+            if cand.replaces_path:
+                detail_text += t("detail_replaces", lang, old_path=cand.replaces_path)
+            ctk.CTkLabel(
+                row,
+                text=detail_text,
+                text_color=pal.text_muted,
+                font=("Consolas", 11),
+                justify="left",
+                anchor="w",
+            ).pack(anchor="w", padx=34, pady=(0, 8))
+            continue
+
+        # Группа из нескольких .exe (1 игра / папка = 1 главный чекбокс)
+        grp_box = ctk.CTkFrame(
+            scroll, fg_color=pal.row_bg, border_color=pal.border, border_width=1, corner_radius=10
+        )
+        grp_box.pack(fill="x", padx=6, pady=5)
+
+        hdr_row = ctk.CTkFrame(grp_box, fg_color="transparent")
+        hdr_row.pack(fill="x", padx=10, pady=(8, 4))
+
+        grp_var = tk.BooleanVar(value=True)
+        child_vars: list[tk.BooleanVar] = []
+
+        def _toggle_group(gv: tk.BooleanVar = grp_var, cvs: list[tk.BooleanVar] = child_vars) -> None:
+            val = bool(gv.get())
+            for cv in cvs:
+                cv.set(val)
+
         ctk.CTkCheckBox(
-            row,
-            text=f"{tag}  {cand.name}",
-            variable=var,
+            hdr_row,
+            text=grp.group_name,
+            variable=grp_var,
             fg_color=pal.accent,
             hover_color=pal.accent_hover,
             checkmark_color=pal.accent_text,
             text_color=pal.text_primary,
             font=("Segoe UI", 12, "bold"),
-        ).pack(anchor="w", padx=10, pady=(8, 2))
+            command=_toggle_group,
+        ).pack(side="left")
 
-        detail_text = t("detail_path", lang, path=cand.path)
-        if cand.replaces_path:
-            detail_text += t("detail_replaces", lang, old_path=cand.replaces_path)
         ctk.CTkLabel(
-            row,
-            text=detail_text,
+            hdr_row,
+            text=t("confirm_group_badge", lang, count=len(grp.candidates)),
+            fg_color=pal.badge_secondary_bg,
+            text_color=pal.badge_secondary_fg,
+            corner_radius=6,
+            font=("Segoe UI", 10, "bold"),
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(8, 0))
+
+        for cand in grp.candidates:
+            cvar = tk.BooleanVar(value=True)
+            child_vars.append(cvar)
+            vars_and_candidates.append((cvar, cand))
+
+            def _sync_master(gv: tk.BooleanVar = grp_var, cvs: list[tk.BooleanVar] = child_vars) -> None:
+                gv.set(any(v.get() for v in cvs))
+
+            sub = ctk.CTkFrame(grp_box, fg_color="transparent")
+            sub.pack(fill="x", padx=(28, 10), pady=2)
+            tag = t("tag_updated", lang) if cand.kind == "updated" else t("tag_new", lang)
+            ctk.CTkCheckBox(
+                sub,
+                text=f"{tag}  {cand.name}",
+                variable=cvar,
+                fg_color=pal.accent,
+                hover_color=pal.accent_hover,
+                checkmark_color=pal.accent_text,
+                text_color=pal.text_primary,
+                font=("Segoe UI", 11, "bold" if cand.path == grp.primary_path else "normal"),
+                command=_sync_master,
+            ).pack(side="left")
+
+            if cand.path == grp.primary_path:
+                ctk.CTkLabel(
+                    sub,
+                    text=t("confirm_primary_badge", lang),
+                    fg_color=pal.badge_primary_bg,
+                    text_color=pal.badge_primary_fg,
+                    corner_radius=6,
+                    font=("Segoe UI", 10, "bold"),
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(8, 0))
+
+        ctk.CTkLabel(
+            grp_box,
+            text=grp.folder,
             text_color=pal.text_muted,
-            font=("Consolas", 11),
-            justify="left",
+            font=("Consolas", 10),
             anchor="w",
-        ).pack(anchor="w", padx=34, pady=(0, 8))
+        ).pack(fill="x", padx=32, pady=(2, 8))
 
     opts = ctk.CTkFrame(win, fg_color="transparent")
     opts.pack(fill="x", padx=16, pady=(8, 4))
@@ -372,6 +474,270 @@ def ask_user_confirmation(
     )
 
 
+def show_diagnostics_dialog(
+    on_collect: Callable[[], NetworkDiagnostics],
+    on_fix_split: Callable[[], bool],
+    lang: str = "ru",
+    parent: tk.Misc | None = None,
+    theme: str = DEFAULT_THEME,
+) -> None:
+    """Показать окно диагностики сети, DNS, AmneziaVPN и целостности split-tunnel."""
+    lang = normalize_lang(lang)
+    pal = get_theme(theme)
+    owns_root = parent is None
+    if owns_root:
+        ctk.set_appearance_mode(pal.appearance_mode)
+
+    win: ctk.CTk | ctk.CTkToplevel = (
+        ctk.CTk(fg_color=pal.win_bg) if owns_root else ctk.CTkToplevel(parent, fg_color=pal.win_bg)
+    )
+    win.title(t("diag_title", lang))
+    win.geometry("620x360")
+    win.resizable(False, False)
+    if not owns_root and parent is not None:
+        try:
+            if parent.winfo_viewable():
+                win.transient(parent)
+        except tk.TclError:
+            pass
+    _apply_windows_titlebar_theme(win, pal)
+    win.attributes("-topmost", True)
+
+    alive = [True]
+    card = ctk.CTkFrame(
+        win, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=12
+    )
+    card.pack(fill="both", expand=True, padx=16, pady=(16, 10))
+
+    status_lbl = ctk.CTkLabel(
+        card, text=t("diag_running", lang), text_color=pal.text_muted, font=("Segoe UI", 11)
+    )
+    status_lbl.pack(anchor="w", padx=16, pady=(12, 8))
+
+    rows: dict[str, ctk.CTkLabel] = {}
+    for key, title_key in (
+        ("ip", "diag_ip_lbl"),
+        ("loc", "diag_loc_lbl"),
+        ("dns", "diag_dns_lbl"),
+        ("amnezia", "diag_amnezia_lbl"),
+        ("split", "diag_split_lbl"),
+    ):
+        r = ctk.CTkFrame(card, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=4)
+        ctk.CTkLabel(
+            r, text=t(title_key, lang), text_color=pal.text_muted, width=155, anchor="w", font=("Segoe UI", 12)
+        ).pack(side="left")
+        val_lbl = ctk.CTkLabel(
+            r, text="…", text_color=pal.text_primary, anchor="w", wraplength=400, justify="left", font=("Segoe UI", 12, "bold")
+        )
+        val_lbl.pack(side="left", fill="x", expand=True)
+        rows[key] = val_lbl
+
+    btns = ctk.CTkFrame(win, fg_color="transparent")
+    btns.pack(fill="x", padx=16, pady=(0, 14))
+
+    fix_btn = ctk.CTkButton(
+        btns,
+        text=t("diag_btn_fix_split", lang),
+        fg_color=pal.danger,
+        hover_color=pal.danger_hover,
+        text_color="#FFFFFF",
+        font=("Segoe UI", 12, "bold"),
+        command=lambda: _do_fix(),
+    )
+
+    def _load() -> None:
+        recheck_btn.configure(state="disabled")
+        status_lbl.configure(text=t("diag_running", lang))
+
+        def _worker() -> None:
+            diag = on_collect()
+
+            def _apply() -> None:
+                if not alive[0]:
+                    return
+                recheck_btn.configure(state="normal")
+                status_lbl.configure(text="")
+                rows["ip"].configure(text=diag.ip or "—")
+                rows["loc"].configure(text=diag.location or "—")
+                rows["dns"].configure(text=", ".join(diag.dns_servers) if diag.dns_servers else "Auto / DHCP")
+
+                st = diag.amnezia_status
+                if st.tunnel_active:
+                    amn_txt = t("vpn_status_connected", lang, tunnel=st.tunnel_name or "VPN")
+                    amn_col = pal.ping_good
+                elif st.ui_running:
+                    amn_txt = t("vpn_status_running_no_tunnel", lang)
+                    amn_col = pal.ping_med
+                elif st.service_running:
+                    amn_txt = t("vpn_status_service_only", lang)
+                    amn_col = pal.ping_med
+                else:
+                    amn_txt = t("vpn_status_stopped", lang)
+                    amn_col = pal.ping_bad
+                rows["amnezia"].configure(text=amn_txt, text_color=amn_col)
+
+                if diag.split_tunnel_ok:
+                    rows["split"].configure(text=t("diag_split_ok", lang), text_color=pal.ping_good)
+                    fix_btn.pack_forget()
+                else:
+                    rows["split"].configure(
+                        text=t(
+                            "diag_split_broken",
+                            lang,
+                            raw=diag.split_tunnel_enabled or "unset",
+                            mode=diag.route_mode if diag.route_mode is not None else "unset",
+                        ),
+                        text_color=pal.ping_bad,
+                    )
+                    if not fix_btn.winfo_ismapped():
+                        fix_btn.pack(side="left", padx=(8, 0))
+
+            try:
+                win.after(0, _apply)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _do_fix() -> None:
+        if on_fix_split():
+            messagebox.showinfo(t("app_title", lang), t("split_repaired_msg", lang), parent=win)
+        _load()
+
+    recheck_btn = ctk.CTkButton(
+        btns,
+        text=t("diag_btn_recheck", lang),
+        fg_color=pal.accent,
+        hover_color=pal.accent_hover,
+        text_color=pal.accent_text,
+        font=("Segoe UI", 12, "bold"),
+        command=_load,
+    )
+    recheck_btn.pack(side="left")
+
+    ctk.CTkButton(
+        btns,
+        text=t("ping_btn_close", lang),
+        fg_color=pal.card_bg,
+        hover_color=pal.card_hover,
+        border_color=pal.border,
+        border_width=1,
+        text_color=pal.text_primary,
+        command=lambda: (alive.__setitem__(0, False), win.destroy()),
+    ).pack(side="right")
+
+    win.protocol("WM_DELETE_WINDOW", lambda: (alive.__setitem__(0, False), win.destroy()))
+    _load()
+    win.lift()
+    win.focus_force()
+    if owns_root:
+        win.mainloop()
+    elif parent is not None:
+        win.grab_set()
+        parent.wait_window(win)
+
+
+def show_activity_log_dialog(
+    events: list[ActivityEvent],
+    on_clear: Callable[[], None] | None = None,
+    lang: str = "ru",
+    parent: tk.Misc | None = None,
+    theme: str = DEFAULT_THEME,
+) -> None:
+    """Показать окно журнала событий (Activity Log)."""
+    lang = normalize_lang(lang)
+    pal = get_theme(theme)
+    owns_root = parent is None
+    if owns_root:
+        ctk.set_appearance_mode(pal.appearance_mode)
+
+    win: ctk.CTk | ctk.CTkToplevel = (
+        ctk.CTk(fg_color=pal.win_bg) if owns_root else ctk.CTkToplevel(parent, fg_color=pal.win_bg)
+    )
+    win.title(t("activity_title", lang))
+    win.geometry("760x460")
+    win.minsize(640, 360)
+    if not owns_root and parent is not None:
+        try:
+            if parent.winfo_viewable():
+                win.transient(parent)
+        except tk.TclError:
+            pass
+    _apply_windows_titlebar_theme(win, pal)
+    _configure_treeview_style(win, pal)
+    win.attributes("-topmost", True)
+
+    wrap = ctk.CTkFrame(
+        win, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=12
+    )
+    wrap.pack(fill="both", expand=True, padx=16, pady=(16, 10))
+
+    tree = ttk.Treeview(
+        wrap, columns=("time", "type", "details"), show="headings", style="Cyber.Treeview"
+    )
+    scroll = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0), pady=4)
+    scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 4), pady=4)
+
+    for col, (title_txt, w, anc) in {
+        "time": (t("activity_col_time", lang), 145, tk.CENTER),
+        "type": (t("activity_col_type", lang), 130, tk.W),
+        "details": (t("activity_col_details", lang), 430, tk.W),
+    }.items():
+        tree.heading(col, text=title_txt)
+        tree.column(col, width=w, minwidth=80, anchor=anc)
+
+    def _populate(items: list[ActivityEvent]) -> None:
+        tree.delete(*tree.get_children())
+        if not items:
+            tree.insert("", tk.END, values=("—", "—", t("activity_empty_msg", lang)))
+            return
+        for ev in items:
+            kind_key = f"activity_kind_{ev.kind}"
+            try:
+                kind_lbl = t(kind_key, lang)
+            except KeyError:
+                kind_lbl = ev.kind
+            tree.insert("", tk.END, values=(ev.timestamp, kind_lbl, ev.summary))
+
+    _populate(events)
+
+    btns = ctk.CTkFrame(win, fg_color="transparent")
+    btns.pack(fill="x", padx=16, pady=(0, 14))
+    if on_clear is not None:
+        ctk.CTkButton(
+            btns,
+            text=t("activity_btn_clear", lang),
+            fg_color=pal.card_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.ping_bad,
+            command=lambda: (on_clear(), _populate([])),
+        ).pack(side="left")
+
+    ctk.CTkButton(
+        btns,
+        text=t("ping_btn_close", lang),
+        fg_color=pal.card_bg,
+        hover_color=pal.card_hover,
+        border_color=pal.border,
+        border_width=1,
+        text_color=pal.text_primary,
+        command=win.destroy,
+    ).pack(side="right")
+
+    win.lift()
+    win.focus_force()
+    if owns_root:
+        win.mainloop()
+    elif parent is not None:
+        win.grab_set()
+        parent.wait_window(win)
+
+
 def pick_running_app_dialog(
     apps: list[RunningApp],
     lang: str = "ru",
@@ -476,10 +842,7 @@ def pick_running_app_dialog(
 
     def _refresh() -> None:
         nonlocal all_apps
-        if on_refresh is not None:
-            all_apps = list(on_refresh())
-        else:
-            all_apps = list_running_apps()
+        all_apps = list(on_refresh()) if on_refresh is not None else list_running_apps()
         _render_list()
 
     def _accept() -> None:
@@ -573,7 +936,7 @@ def ask_first_run_setup(
     initial_lang: str | None = None,
     theme: str = DEFAULT_THEME,
 ) -> tuple[bool, bool, bool, str]:
-    """Показать приветственное окно при первом запуске и вернуть (подтверждено, автозапуск, поиск_игр, язык)."""
+    """Показать приветственное окно при первом запуске."""
     start_lang = normalize_lang(initial_lang)
     pal = get_theme(theme)
     ctk.set_appearance_mode(pal.appearance_mode)
@@ -603,14 +966,11 @@ def ask_first_run_setup(
 
     cur_lang = [start_lang]
 
-    def _on_lang_pick(code: str) -> None:
-        _apply_language(code)
-
     lang_shell, lang_btns = _create_pill_group(
         top_bar,
         [("ru", "Русский"), ("en", "English")],
         start_lang,
-        _on_lang_pick,
+        lambda code: _apply_language(code),
         pal,
         height=26,
         font_size=11,
@@ -790,10 +1150,7 @@ def manage_vpn_apps_dialog(
             row = ctk.CTkFrame(scroll, fg_color=pal.row_bg, corner_radius=8)
             row.pack(fill="x", padx=6, pady=3)
             ctk.CTkLabel(
-                row,
-                text=val,
-                font=("Consolas", 12, "bold"),
-                text_color=pal.text_primary,
+                row, text=val, font=("Consolas", 12, "bold"), text_color=pal.text_primary
             ).pack(side="left", padx=(10, 8), pady=6)
             badge_bg = pal.badge_primary_bg if kind == "exe" else pal.badge_secondary_bg
             badge_fg = pal.badge_primary_fg if kind == "exe" else pal.badge_secondary_fg
@@ -1009,7 +1366,6 @@ def ping_tester_dialog(
     stack.pack(fill="both", expand=True, padx=16, pady=(0, 6))
     frame_cur.pack(fill="both", expand=True)
 
-    # Вкладка 1: Текущий VPN
     ctk.CTkLabel(
         frame_cur,
         text=t("ping_current_desc", lang),
@@ -1038,7 +1394,7 @@ def ping_tester_dialog(
     cur_tree.tag_configure("ping_medium", foreground=pal.ping_med)
     cur_tree.tag_configure("ping_bad", foreground=pal.ping_bad)
 
-    cur_headings = {
+    for col, (title_txt, width, anchor) in {
         "time": (t("ping_col_time", lang), 70, tk.CENTER),
         "location": (t("ping_col_location", lang), 150, tk.W),
         "ip": (t("ping_col_ip", lang), 110, tk.W),
@@ -1048,8 +1404,7 @@ def ping_tester_dialog(
         "google": ("Google", 72, tk.CENTER),
         "discord": ("Discord", 72, tk.CENTER),
         "telegram": ("Telegram", 78, tk.CENTER),
-    }
-    for col, (title_txt, width, anchor) in cur_headings.items():
+    }.items():
         cur_tree.heading(col, text=title_txt)
         cur_tree.column(col, width=width, minwidth=55, anchor=anchor)
 
@@ -1121,7 +1476,6 @@ def ping_tester_dialog(
         command=lambda: (current_history.clear(), _render_cur()),
     ).pack(side="left")
 
-    # Вкладка 2: Мои серверы / .conf
     ctk.CTkLabel(
         frame_srv,
         text=t("ping_servers_desc", lang),
@@ -1365,7 +1719,7 @@ def ping_tester_dialog(
 
 
 class MainAppWindow:
-    """Единое главное окно с домашней страницей, 5 вкладками и живым переключением тем."""
+    """Единое главное окно с 5 вкладками, DnD, живым графиком пинга и 3 темами."""
 
     def __init__(
         self,
@@ -1386,11 +1740,20 @@ class MainAppWindow:
         on_add_bypass_paths: Callable[[list[str], bool], tuple[int, int]] | None = None,
         on_remove_bypass_paths: Callable[[list[str], bool], tuple[int, int]] | None = None,
         on_move_bypass_to_vpn: Callable[[list[str], bool], tuple[int, int]] | None = None,
+        on_clean_dead_bypass: Callable[[], tuple[int, int]] | None = None,
         on_save_watch_dirs: Callable[[list[str]], None] | None = None,
         on_reset_watch_dirs: Callable[[], list[str]] | None = None,
         on_remove_ignored: Callable[[list[str]], None] | None = None,
         on_clear_ignored: Callable[[], None] | None = None,
         on_check_updates: Callable[[], UpdateInfo | None] | None = None,
+        on_install_update: Callable[[UpdateInfo, Callable[[int, int], None]], tuple[bool, str]] | None = None,
+        on_fix_split_tunnel: Callable[[], bool] | None = None,
+        on_collect_diagnostics: Callable[[], NetworkDiagnostics] | None = None,
+        on_apply_scenario: Callable[[str], str] | None = None,
+        on_save_scenario: Callable[[str], str] | None = None,
+        on_delete_scenario: Callable[[str], str] | None = None,
+        on_get_activity_events: Callable[[], list[ActivityEvent]] | None = None,
+        on_clear_activity_events: Callable[[], None] | None = None,
         on_restore_backup: Callable[[], str | None] | None = None,
         on_export_profile: Callable[[], str | None] | None = None,
         on_import_profile: Callable[[], str | None] | None = None,
@@ -1416,11 +1779,20 @@ class MainAppWindow:
         self._on_add_bypass_paths = on_add_bypass_paths
         self._on_remove_bypass_paths = on_remove_bypass_paths
         self._on_move_bypass_to_vpn = on_move_bypass_to_vpn
+        self._on_clean_dead_bypass = on_clean_dead_bypass
         self._on_save_watch_dirs = on_save_watch_dirs
         self._on_reset_watch_dirs = on_reset_watch_dirs
         self._on_remove_ignored = on_remove_ignored
         self._on_clear_ignored = on_clear_ignored
         self._on_check_updates = on_check_updates
+        self._on_install_update = on_install_update
+        self._on_fix_split_tunnel = on_fix_split_tunnel
+        self._on_collect_diagnostics = on_collect_diagnostics
+        self._on_apply_scenario = on_apply_scenario
+        self._on_save_scenario = on_save_scenario
+        self._on_delete_scenario = on_delete_scenario
+        self._on_get_activity_events = on_get_activity_events
+        self._on_clear_activity_events = on_clear_activity_events
         self._on_restore_backup = on_restore_backup
         self._on_export_profile = on_export_profile
         self._on_import_profile = on_import_profile
@@ -1437,8 +1809,8 @@ class MainAppWindow:
 
         ctk.set_appearance_mode(self.pal.appearance_mode)
         self.root = ctk.CTk(fg_color=self.pal.win_bg)
-        self.root.geometry("940x660")
-        self.root.minsize(840, 580)
+        self.root.geometry("960x735")
+        self.root.minsize(860, 680)
         if icon_path is not None and icon_path.is_file():
             try:
                 self.root.iconbitmap(str(icon_path))
@@ -1454,9 +1826,13 @@ class MainAppWindow:
         )
         self._dnd_var = tk.BooleanVar(value=bool(snap.get("dnd_fullscreen", True)))
         self._check_updates_var = tk.BooleanVar(value=bool(snap.get("check_updates", True)))
+        self._reactive_watch_var = tk.BooleanVar(value=bool(snap.get("reactive_watch", True)))
+        self._vpn_drop_var = tk.BooleanVar(value=bool(snap.get("notify_vpn_drop", True)))
+        self._hotkey_var = tk.BooleanVar(value=bool(snap.get("global_hotkey_enabled", False)))
         interval_min = max(1, round(int(snap.get("poll_interval_seconds", 3600)) / 60))
         self._interval_var = tk.StringVar(value=str(interval_min))
         self._theme_display_var = tk.StringVar(value=self.pal.name)
+        self._scenario_var = tk.StringVar(value="")
 
         self._except_apps: list[dict[str, str]] = []
         self._shown_bypass_paths: list[str] = []
@@ -1466,7 +1842,17 @@ class MainAppWindow:
         self._current_vpn_history: list[CurrentVpnProbe] = []
         self._watch_dirs: list[str] = []
         self._ignored_exes: list[str] = []
+        self._scenario_names: list[str] = []
+        self._scenario_counts: dict[str, int] = {}
+        self._selected_builtin_key: str | None = "gaming"
+        self._scenario_applying = False
         self._ping_sub_mode = "cur"
+
+        # Состояние живого монитора пинга
+        self._live_stop_event = threading.Event()
+        self._live_running = False
+        self._live_samples: list[float | None] = []
+        self._live_targets_map: dict[str, tuple[str, int | None]] = {}
 
         self._build_header_and_nav()
 
@@ -1488,6 +1874,7 @@ class MainAppWindow:
         self._build_settings_tab()
 
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        self._drop_target = Win32DropTarget(self.root, self._on_files_dropped)
 
         self._load_snapshot_into_widgets(snap)
         self.set_language(self.lang, notify_callback=False)
@@ -1529,7 +1916,7 @@ class MainAppWindow:
 
         self._version_badge = ctk.CTkLabel(
             title_inner,
-            text="v1.5",
+            text="v1.6",
             fg_color=pal.badge_primary_bg,
             text_color=pal.badge_primary_fg,
             corner_radius=10,
@@ -1633,7 +2020,7 @@ class MainAppWindow:
         pal = self.pal
 
         kpi_grid = ctk.CTkFrame(page, fg_color="transparent")
-        kpi_grid.pack(fill="x", pady=(0, 10))
+        kpi_grid.pack(fill="x", pady=(0, 8))
         kpi_grid.columnconfigure((0, 1, 2), weight=1, uniform="kpi")
 
         self._kpi_cards: list[ctk.CTkFrame] = []
@@ -1659,14 +2046,37 @@ class MainAppWindow:
                 text_color=pal.success if idx == 1 else pal.text_primary,
                 font=("Segoe UI", 24, "bold"),
             )
-            val.pack(anchor="w", padx=14, pady=(0, 10))
+            val.pack(anchor="w", padx=14, pady=(0, 8))
 
             self._kpi_cards.append(card)
             self._kpi_stripes.append(stripe)
             self._kpi_title_labels.append((key, lbl))
             self._kpi_value_labels.append(val)
 
-        # Динамический баннер отложенных кандидатов (DND)
+        # Баннер нарушения целостности split-tunneling
+        self._split_warn_banner = ctk.CTkFrame(
+            page, fg_color=pal.badge_primary_bg, border_color=pal.danger, border_width=1, corner_radius=10
+        )
+        self._split_warn_lbl = ctk.CTkLabel(
+            self._split_warn_banner,
+            text="",
+            text_color=pal.ping_bad,
+            font=("Segoe UI", 12, "bold"),
+        )
+        self._split_warn_lbl.pack(side="left", padx=(14, 8), pady=7)
+        self._split_warn_btn = ctk.CTkButton(
+            self._split_warn_banner,
+            text="",
+            height=26,
+            fg_color=pal.danger,
+            hover_color=pal.danger_hover,
+            text_color="#FFFFFF",
+            font=("Segoe UI", 11, "bold"),
+            command=self._on_fix_split_banner_clicked,
+        )
+        self._split_warn_btn.pack(side="right", padx=12, pady=6)
+
+        # Баннер отложенных кандидатов (DND)
         self._pending_banner = ctk.CTkFrame(
             page, fg_color=pal.badge_secondary_bg, border_color=pal.secondary, border_width=1, corner_radius=10
         )
@@ -1676,11 +2086,11 @@ class MainAppWindow:
             text_color=pal.text_primary,
             font=("Segoe UI", 12, "bold"),
         )
-        self._pending_banner_lbl.pack(side="left", padx=(14, 8), pady=8)
+        self._pending_banner_lbl.pack(side="left", padx=(14, 8), pady=7)
         self._pending_banner_btn = ctk.CTkButton(
             self._pending_banner,
             text="",
-            height=28,
+            height=26,
             fg_color=pal.secondary,
             hover_color=pal.secondary_hover,
             text_color=pal.secondary_text,
@@ -1689,11 +2099,11 @@ class MainAppWindow:
         )
         self._pending_banner_btn.pack(side="right", padx=12, pady=6)
 
-        # Двухстрочная карточка статуса: мониторинг + живой статус AmneziaVPN
+        # Статус-карта (мониторинг + AmneziaVPN + Диагностика + Журнал)
         self._home_status_card = ctk.CTkFrame(
             page, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=12
         )
-        self._home_status_card.pack(fill="x", pady=(0, 12))
+        self._home_status_card.pack(fill="x", pady=(0, 8))
 
         status_row1 = ctk.CTkFrame(self._home_status_card, fg_color="transparent")
         status_row1.pack(fill="x", padx=14, pady=(8, 4))
@@ -1750,10 +2160,125 @@ class MainAppWindow:
         )
         self._amnezia_restart_btn.pack(side="right")
 
+        self._home_activity_btn = ctk.CTkButton(
+            status_row2,
+            text="",
+            height=26,
+            width=118,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.text_primary,
+            font=("Segoe UI", 11),
+            command=self._on_open_activity_log,
+        )
+        self._home_activity_btn.pack(side="right", padx=(0, 6))
+
+        self._home_diag_btn = ctk.CTkButton(
+            status_row2,
+            text="",
+            height=26,
+            width=126,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.secondary,
+            font=("Segoe UI", 11, "bold"),
+            command=self._on_open_diagnostics,
+        )
+        self._home_diag_btn.pack(side="right", padx=(0, 6))
+
+        # Полоса сценариев на Главной
+        self._scenario_card = ctk.CTkFrame(
+            page, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=10
+        )
+        self._scenario_card.pack(fill="x", pady=(0, 10))
+
+        sc_top = ctk.CTkFrame(self._scenario_card, fg_color="transparent")
+        sc_top.pack(fill="x", padx=12, pady=(7, 2))
+
+        self._scenario_lbl = ctk.CTkLabel(
+            sc_top, text="", text_color=pal.text_muted, font=("Segoe UI", 11, "bold")
+        )
+        self._scenario_lbl.pack(side="left", padx=(2, 8))
+
+        self._scenario_menu = ctk.CTkOptionMenu(
+            sc_top,
+            variable=self._scenario_var,
+            values=["—"],
+            width=245,
+            height=26,
+            font=("Segoe UI", 11),
+            fg_color=pal.input_bg,
+            button_color=pal.border,
+            button_hover_color=pal.card_hover,
+            dropdown_fg_color=pal.card_bg,
+            dropdown_hover_color=pal.card_hover,
+            dropdown_text_color=pal.text_primary,
+            text_color=pal.text_primary,
+            command=self._on_scenario_selected,
+        )
+        self._scenario_menu.pack(side="left", padx=(0, 8))
+
+        self._scenario_apply_btn = ctk.CTkButton(
+            sc_top,
+            text="",
+            height=26,
+            width=92,
+            fg_color=pal.accent,
+            hover_color=pal.accent_hover,
+            text_color=pal.accent_text,
+            font=("Segoe UI", 11, "bold"),
+            command=self._on_apply_scenario_clicked,
+        )
+        self._scenario_apply_btn.pack(side="left", padx=(0, 6))
+
+        self._scenario_save_btn = ctk.CTkButton(
+            sc_top,
+            text="",
+            height=26,
+            width=136,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.text_primary,
+            font=("Segoe UI", 11),
+            command=self._on_save_scenario_clicked,
+        )
+        self._scenario_save_btn.pack(side="left", padx=(0, 6))
+
+        self._scenario_delete_btn = ctk.CTkButton(
+            sc_top,
+            text="",
+            height=26,
+            width=76,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.ping_bad,
+            font=("Segoe UI", 11),
+            command=self._on_delete_scenario_clicked,
+        )
+        self._scenario_delete_btn.pack(side="left")
+
+        self._scenario_desc_lbl = ctk.CTkLabel(
+            self._scenario_card,
+            text="",
+            text_color=pal.text_muted,
+            font=("Segoe UI", 10),
+            anchor="w",
+            justify="left",
+        )
+        self._scenario_desc_lbl.pack(fill="x", padx=14, pady=(0, 7))
+
         self._home_actions_title_lbl = ctk.CTkLabel(
             page, text="", text_color=pal.text_muted, font=("Segoe UI", 11, "bold")
         )
-        self._home_actions_title_lbl.pack(anchor="w", pady=(0, 6))
+        self._home_actions_title_lbl.pack(anchor="w", pady=(0, 4))
 
         cards_grid = ctk.CTkFrame(page, fg_color="transparent")
         cards_grid.pack(fill="both", expand=True)
@@ -1782,10 +2307,10 @@ class MainAppWindow:
             )
 
             bar = ctk.CTkFrame(box, fg_color=pal.accent, width=4, corner_radius=2)
-            bar.pack(side="left", fill="y", padx=(8, 10), pady=10)
+            bar.pack(side="left", fill="y", padx=(8, 10), pady=8)
 
             txt_col = ctk.CTkFrame(box, fg_color="transparent")
-            txt_col.pack(side="left", fill="both", expand=True, pady=8)
+            txt_col.pack(side="left", fill="both", expand=True, pady=6)
 
             t_lbl = ctk.CTkLabel(
                 txt_col, text="", text_color=pal.text_primary, font=("Segoe UI", 12, "bold"), anchor="w"
@@ -1796,7 +2321,7 @@ class MainAppWindow:
                 text="",
                 text_color=pal.text_muted,
                 font=("Segoe UI", 11),
-                wraplength=255,
+                wraplength=260,
                 justify="left",
                 anchor="w",
             )
@@ -1818,10 +2343,10 @@ class MainAppWindow:
         self._home_hint_lbl = ctk.CTkLabel(
             page, text="", text_color=pal.text_muted, font=("Segoe UI", 11)
         )
-        self._home_hint_lbl.pack(anchor="w", pady=(6, 0))
+        self._home_hint_lbl.pack(anchor="w", pady=(4, 0))
 
     def _build_bypass_tab(self) -> None:
-        """Вкладка 1: просмотр и управление списком обхода (ExceptApps)."""
+        """Вкладка 1: просмотр, поиск и очистка списка обхода (ExceptApps)."""
         page = self._pages[1]
         pal = self.pal
 
@@ -1830,11 +2355,11 @@ class MainAppWindow:
             text="",
             text_color=pal.text_primary,
             font=("Segoe UI", 12),
-            wraplength=860,
+            wraplength=880,
             justify="left",
             anchor="w",
         )
-        self._bypass_header_lbl.pack(fill="x", pady=(0, 8))
+        self._bypass_header_lbl.pack(fill="x", pady=(0, 6))
 
         search_row = ctk.CTkFrame(page, fg_color="transparent")
         search_row.pack(fill="x", pady=(0, 6))
@@ -1857,7 +2382,7 @@ class MainAppWindow:
         self._bypass_count_lbl.pack(side="right")
 
         tools = ctk.CTkFrame(page, fg_color="transparent")
-        tools.pack(fill="x", pady=(0, 8))
+        tools.pack(fill="x", pady=(0, 6))
 
         self._bypass_add_exe_btn = ctk.CTkButton(
             tools,
@@ -1866,7 +2391,7 @@ class MainAppWindow:
             hover_color=pal.accent_hover,
             text_color=pal.accent_text,
             font=("Segoe UI", 12, "bold"),
-            height=32,
+            height=30,
             command=self._on_bypass_add_exe,
         )
         self._bypass_add_exe_btn.pack(side="left", padx=(0, 6))
@@ -1879,10 +2404,23 @@ class MainAppWindow:
             border_color=pal.border,
             border_width=1,
             text_color=pal.text_primary,
-            height=32,
+            height=30,
             command=self._on_bypass_pick_running,
         )
         self._bypass_from_running_btn.pack(side="left", padx=(0, 6))
+
+        self._bypass_clean_dead_btn = ctk.CTkButton(
+            tools,
+            text="",
+            fg_color=pal.card_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.ping_med,
+            height=30,
+            command=self._on_bypass_clean_dead_clicked,
+        )
+        self._bypass_clean_dead_btn.pack(side="left")
 
         self._bypass_move_vpn_btn = ctk.CTkButton(
             tools,
@@ -1892,7 +2430,7 @@ class MainAppWindow:
             border_color=pal.border,
             border_width=1,
             text_color=pal.secondary,
-            height=32,
+            height=30,
             command=self._on_bypass_move_to_vpn,
         )
         self._bypass_move_vpn_btn.pack(side="right", padx=(6, 0))
@@ -1905,10 +2443,15 @@ class MainAppWindow:
             border_color=pal.border,
             border_width=1,
             text_color=pal.ping_bad,
-            height=32,
+            height=30,
             command=self._on_bypass_remove_selected,
         )
         self._bypass_remove_btn.pack(side="right")
+
+        self._bypass_dnd_lbl = ctk.CTkLabel(
+            page, text="", text_color=pal.text_muted, font=("Segoe UI", 11), anchor="w"
+        )
+        self._bypass_dnd_lbl.pack(fill="x", pady=(0, 6))
 
         self._bypass_wrap = ctk.CTkFrame(
             page, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=12
@@ -1928,8 +2471,8 @@ class MainAppWindow:
         self._bypass_tree.configure(yscrollcommand=bypass_scroll.set)
         self._bypass_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0), pady=4)
         bypass_scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 4), pady=4)
-        self._bypass_tree.column("app", width=210, minwidth=110, anchor=tk.W)
-        self._bypass_tree.column("path", width=620, minwidth=220, anchor=tk.W)
+        self._bypass_tree.column("app", width=220, minwidth=110, anchor=tk.W)
+        self._bypass_tree.column("path", width=630, minwidth=220, anchor=tk.W)
         self._bypass_tree.bind("<Delete>", lambda _e: self._on_bypass_remove_selected())
 
         bottom = ctk.CTkFrame(page, fg_color="transparent")
@@ -1959,7 +2502,7 @@ class MainAppWindow:
             text="",
             text_color=pal.text_primary,
             font=("Segoe UI", 12),
-            wraplength=860,
+            wraplength=880,
             justify="left",
             anchor="w",
         )
@@ -2052,7 +2595,7 @@ class MainAppWindow:
             text="",
             text_color=pal.text_muted,
             font=("Segoe UI", 11),
-            wraplength=860,
+            wraplength=880,
             justify="left",
             anchor="w",
         )
@@ -2107,7 +2650,7 @@ class MainAppWindow:
 
         self._ping_mode_shell, self._ping_mode_btns = _create_pill_group(
             top_bar,
-            [("cur", ""), ("srv", "")],
+            [("cur", ""), ("srv", ""), ("live", "")],
             self._ping_sub_mode,
             self._on_ping_mode_changed,
             pal,
@@ -2128,6 +2671,7 @@ class MainAppWindow:
 
         self._ping_frame_cur = ctk.CTkFrame(self._ping_stack, fg_color="transparent")
         self._ping_frame_srv = ctk.CTkFrame(self._ping_stack, fg_color="transparent")
+        self._ping_frame_live = ctk.CTkFrame(self._ping_stack, fg_color="transparent")
         self._ping_frame_cur.pack(fill="both", expand=True)
 
         # Подвкладка 1: Текущий VPN
@@ -2135,7 +2679,7 @@ class MainAppWindow:
             self._ping_frame_cur,
             text="",
             text_color=pal.text_muted,
-            wraplength=860,
+            wraplength=880,
             justify="left",
             anchor="w",
         )
@@ -2207,7 +2751,7 @@ class MainAppWindow:
             self._ping_frame_srv,
             text="",
             text_color=pal.text_muted,
-            wraplength=860,
+            wraplength=880,
             justify="left",
             anchor="w",
         )
@@ -2354,6 +2898,92 @@ class MainAppWindow:
         self._srv_name_entry.bind("<Return>", lambda _e: self._on_add_ping_server())
         self._srv_tree.bind("<Delete>", lambda _e: self._on_remove_ping_servers())
 
+        # Подвкладка 3: Живой монитор пинга (Canvas sparkline)
+        self._ping_live_desc_lbl = ctk.CTkLabel(
+            self._ping_frame_live,
+            text="",
+            text_color=pal.text_muted,
+            wraplength=880,
+            justify="left",
+            anchor="w",
+        )
+        self._ping_live_desc_lbl.pack(fill="x", pady=(0, 8))
+
+        live_bar = ctk.CTkFrame(self._ping_frame_live, fg_color="transparent")
+        live_bar.pack(fill="x", pady=(0, 8))
+
+        self._live_target_var = tk.StringVar(value="Cloudflare (1.1.1.1:443)")
+        self._live_target_combo = ctk.CTkComboBox(
+            live_bar,
+            variable=self._live_target_var,
+            values=["Cloudflare (1.1.1.1:443)"],
+            width=330,
+            height=32,
+            fg_color=pal.input_bg,
+            border_color=pal.border,
+            button_color=pal.border,
+            button_hover_color=pal.card_hover,
+            dropdown_fg_color=pal.card_bg,
+            dropdown_hover_color=pal.card_hover,
+            dropdown_text_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        self._live_target_combo.pack(side="left", padx=(0, 8))
+
+        self._live_toggle_btn = ctk.CTkButton(
+            live_bar,
+            text="",
+            width=105,
+            height=32,
+            fg_color=pal.accent,
+            hover_color=pal.accent_hover,
+            text_color=pal.accent_text,
+            font=("Segoe UI", 12, "bold"),
+            command=self._toggle_live_monitor,
+        )
+        self._live_toggle_btn.pack(side="left", padx=(0, 6))
+
+        self._live_clear_btn = ctk.CTkButton(
+            live_bar,
+            text="",
+            width=95,
+            height=32,
+            fg_color=pal.card_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.text_primary,
+            command=self._clear_live_monitor,
+        )
+        self._live_clear_btn.pack(side="left")
+
+        self._live_wrap = ctk.CTkFrame(
+            self._ping_frame_live,
+            fg_color=pal.card_bg,
+            border_color=pal.border,
+            border_width=1,
+            corner_radius=12,
+        )
+        self._live_wrap.pack(fill="both", expand=True, pady=(0, 8))
+
+        self._live_canvas = tk.Canvas(
+            self._live_wrap,
+            bg=pal.card_bg,
+            highlightthickness=0,
+            height=240,
+        )
+        self._live_canvas.pack(fill="both", expand=True, padx=10, pady=10)
+        self._live_canvas.bind("<Configure>", lambda _e: self._draw_live_chart())
+
+        self._live_stats_lbl = ctk.CTkLabel(
+            self._ping_frame_live,
+            text="",
+            text_color=pal.text_primary,
+            font=("Consolas", 12),
+            anchor="w",
+        )
+        self._live_stats_lbl.pack(fill="x")
+
     def _build_settings_tab(self) -> None:
         page = self._pages[4]
         pal = self.pal
@@ -2432,6 +3062,36 @@ class MainAppWindow:
             text_color=pal.text_primary,
         )
         self._settings_dnd_sw.pack(anchor="w", padx=16, pady=(0, 8))
+
+        self._settings_reactive_sw = ctk.CTkSwitch(
+            self._settings_card,
+            text="",
+            variable=self._reactive_watch_var,
+            progress_color=pal.accent,
+            button_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        self._settings_reactive_sw.pack(anchor="w", padx=16, pady=(0, 8))
+
+        self._settings_vpn_drop_sw = ctk.CTkSwitch(
+            self._settings_card,
+            text="",
+            variable=self._vpn_drop_var,
+            progress_color=pal.accent,
+            button_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        self._settings_vpn_drop_sw.pack(anchor="w", padx=16, pady=(0, 8))
+
+        self._settings_hotkey_sw = ctk.CTkSwitch(
+            self._settings_card,
+            text="",
+            variable=self._hotkey_var,
+            progress_color=pal.accent,
+            button_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        self._settings_hotkey_sw.pack(anchor="w", padx=16, pady=(0, 8))
 
         self._settings_check_updates_sw = ctk.CTkSwitch(
             self._settings_card,
@@ -2667,6 +3327,17 @@ class MainAppWindow:
         )
         self._btn_check_updates.pack(side="right")
 
+        self._btn_install_update = ctk.CTkButton(
+            tools_row1,
+            text="",
+            height=30,
+            fg_color=pal.success,
+            hover_color=pal.success_hover,
+            text_color="#FFFFFF",
+            font=("Segoe UI", 11, "bold"),
+            command=self._on_update_badge_clicked,
+        )
+
         tools_row2 = ctk.CTkFrame(self._settings_tools_card, fg_color="transparent")
         tools_row2.pack(fill="x", padx=12, pady=(4, 10))
 
@@ -2694,7 +3365,20 @@ class MainAppWindow:
             text_color=pal.text_primary,
             command=self._on_open_folder,
         )
-        self._settings_open_dir_btn.pack(side="left")
+        self._settings_open_dir_btn.pack(side="left", padx=(0, 6))
+
+        self._btn_activity_log = ctk.CTkButton(
+            tools_row2,
+            text="",
+            height=30,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.text_primary,
+            command=self._on_open_activity_log,
+        )
+        self._btn_activity_log.pack(side="left")
 
         self._settings_quit_btn = ctk.CTkButton(
             tools_row2,
@@ -2721,8 +3405,40 @@ class MainAppWindow:
         except tk.TclError:
             pass
 
+    def _on_files_dropped(self, raw_paths: list[str]) -> None:
+        if not self._alive:
+            return
+        exes = extract_exe_paths_from_drop(raw_paths)
+        if not exes:
+            msg = t("dnd_drop_none_valid", self.lang)
+            self._bypass_status_lbl.configure(text=msg)
+            self._vpn_status_lbl.configure(text=msg)
+            return
+
+        if self.active_tab_index == 2:
+            added = 0
+            for exe in exes:
+                item = ("exe", os.path.basename(exe).lower())
+                if item not in self._vpn_entries:
+                    self._vpn_entries.append(item)
+                    added += 1
+            if added > 0:
+                self._vpn_entries.sort(key=lambda it: (0 if it[0] == "exe" else 1, it[1]))
+                self._refresh_vpn_list()
+            self._vpn_status_lbl.configure(text=t("dnd_drop_added_vpn", self.lang, added=added))
+            return
+
+        if self._on_add_bypass_paths is not None:
+            added, total = self._on_add_bypass_paths(exes, bool(self._bypass_restart_var.get()))
+            self._bypass_status_lbl.configure(
+                text=t("dnd_drop_added_bypass", self.lang, added=added, total=total)
+            )
+            self._reload_except_apps_from_snapshot()
+            if self.active_tab_index == 0:
+                self.select_tab(1)
+
     def set_update_info(self, info: UpdateInfo | None) -> None:
-        """Показать или скрыть бейдж новой версии в шапке."""
+        """Показать или скрыть бейдж новой версии и кнопку автообновления."""
         self._update_info = info
         if not self._alive:
             return
@@ -2732,13 +3448,58 @@ class MainAppWindow:
             )
             if not self._update_badge_btn.winfo_ismapped():
                 self._update_badge_btn.pack(side="left", padx=(6, 0))
+            self._btn_install_update.configure(text=t("update_btn_install_now", self.lang))
+            if not self._btn_install_update.winfo_ismapped():
+                self._btn_install_update.pack(side="right", padx=(0, 6))
         else:
             self._update_badge_btn.pack_forget()
+            self._btn_install_update.pack_forget()
 
     def _on_update_badge_clicked(self) -> None:
         info = self._update_info
         if info is None or not info.is_newer:
             return
+        if self._on_install_update is not None and getattr(sys, "frozen", False):
+            ok = messagebox.askyesno(
+                t("app_title", self.lang),
+                t(
+                    "update_open_release_prompt",
+                    self.lang,
+                    latest=info.latest_version,
+                    current=info.current_version,
+                ),
+                parent=self.root,
+            )
+            if not ok:
+                return
+            self._btn_install_update.configure(state="disabled")
+            self._update_badge_btn.configure(state="disabled")
+
+            def _progress(dl: int, total: int) -> None:
+                pct = min(100, round(dl * 100 / total)) if total > 0 else 0
+                self._safe_after(
+                    lambda p=pct: self._tools_status_lbl.configure(
+                        text=t("update_downloading_msg", self.lang, pct=p)
+                    )
+                )
+
+            def _worker() -> None:
+                ok_inst, msg = self._on_install_update(info, _progress)  # type: ignore[misc]
+
+                def _done() -> None:
+                    if not self._alive:
+                        return
+                    self._btn_install_update.configure(state="normal")
+                    self._update_badge_btn.configure(state="normal")
+                    self._tools_status_lbl.configure(text=msg)
+                    if not ok_inst:
+                        messagebox.showerror(t("app_title", self.lang), msg, parent=self.root)
+
+                self._safe_after(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
         ok = messagebox.askyesno(
             t("app_title", self.lang),
             t(
@@ -2774,12 +3535,155 @@ class MainAppWindow:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_fix_split_banner_clicked(self) -> None:
+        if self._on_fix_split_tunnel is None:
+            return
+        if self._on_fix_split_tunnel():
+            messagebox.showinfo(t("app_title", self.lang), t("split_repaired_msg", self.lang), parent=self.root)
+        self.refresh_stats()
+
+    def _on_open_diagnostics(self) -> None:
+        if self._on_collect_diagnostics is None:
+            return
+        show_diagnostics_dialog(
+            self._on_collect_diagnostics,
+            self._on_fix_split_tunnel or (lambda: False),
+            lang=self.lang,
+            parent=self.root,
+            theme=self.theme_key,
+        )
+        self.refresh_stats()
+
+    def _on_open_activity_log(self) -> None:
+        if self._on_get_activity_events is None:
+            return
+        events = self._on_get_activity_events()
+        show_activity_log_dialog(
+            events,
+            on_clear=self._on_clear_activity_events,
+            lang=self.lang,
+            parent=self.root,
+            theme=self.theme_key,
+        )
+
     def _on_review_pending_clicked(self) -> None:
         if self._on_review_pending is not None:
             self._on_review_pending()
 
+    def _match_builtin_scenario_key(self, label: str) -> str | None:
+        cleaned = label.strip()
+        if not cleaned:
+            return None
+        for key in BUILTIN_SCENARIO_KEYS:
+            title_key = BUILTIN_SCENARIOS[key]["title_key"]
+            for lang_code in (self.lang, "ru", "en"):
+                if cleaned == t(title_key, lang_code):
+                    return key
+        return None
+
+    def _on_scenario_selected(self, choice: str) -> None:
+        self._selected_builtin_key = self._match_builtin_scenario_key(choice)
+        self._update_scenario_description()
+
+    def _update_scenario_description(self) -> None:
+        if self._scenario_applying:
+            return
+        cur = self._scenario_var.get().strip()
+        builtin_key = self._selected_builtin_key or self._match_builtin_scenario_key(cur)
+        if builtin_key is not None and builtin_key in BUILTIN_SCENARIOS:
+            self._selected_builtin_key = builtin_key
+            self._scenario_desc_lbl.configure(
+                text=t(BUILTIN_SCENARIOS[builtin_key]["desc_key"], self.lang)
+            )
+            self._scenario_delete_btn.configure(state="disabled")
+        else:
+            self._selected_builtin_key = None
+            cnt = self._scenario_counts.get(cur, 0)
+            self._scenario_desc_lbl.configure(
+                text=t("scenario_custom_desc", self.lang, count=cnt)
+            )
+            self._scenario_delete_btn.configure(
+                state="normal" if (cur and cur != "—") else "disabled"
+            )
+
+    def _on_apply_scenario_clicked(self) -> None:
+        if self._on_apply_scenario is None or self._scenario_applying:
+            return
+        name = self._scenario_var.get().strip()
+        if not name or name == "—":
+            return
+
+        self._scenario_applying = True
+        self._scenario_apply_btn.configure(state="disabled")
+        self._scenario_save_btn.configure(state="disabled")
+        self._scenario_delete_btn.configure(state="disabled")
+        self._scenario_menu.configure(state="disabled")
+        self._scenario_desc_lbl.configure(
+            text=t("scenario_applying_msg", self.lang, name=name)
+        )
+
+        apply_cb = self._on_apply_scenario
+
+        def _worker() -> None:
+            err_msg = ""
+            ok_msg = ""
+            try:
+                ok_msg = apply_cb(name)
+            except Exception as exc:
+                err_msg = str(exc)
+
+            def _done() -> None:
+                if not self._alive:
+                    return
+                self._scenario_applying = False
+                self._scenario_apply_btn.configure(state="normal")
+                self._scenario_save_btn.configure(state="normal")
+                self._scenario_menu.configure(state="normal")
+                self.reload_snapshot()
+                self._update_scenario_description()
+                if err_msg:
+                    messagebox.showerror(t("app_title", self.lang), err_msg, parent=self.root)
+                elif ok_msg:
+                    messagebox.showinfo(t("app_title", self.lang), ok_msg, parent=self.root)
+
+            self.root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_save_scenario_clicked(self) -> None:
+        if self._on_save_scenario is None or self._scenario_applying:
+            return
+        name = simpledialog.askstring(
+            t("scenario_lbl", self.lang),
+            t("scenario_save_prompt", self.lang),
+            parent=self.root,
+        )
+        if not name or not name.strip():
+            return
+        cleaned = name.strip()
+        msg = self._on_save_scenario(cleaned)
+        if self._match_builtin_scenario_key(cleaned) is None:
+            self._selected_builtin_key = None
+            self._scenario_var.set(cleaned)
+        self.reload_snapshot()
+        if msg:
+            messagebox.showinfo(t("app_title", self.lang), msg, parent=self.root)
+
+    def _on_delete_scenario_clicked(self) -> None:
+        if self._on_delete_scenario is None or self._scenario_applying:
+            return
+        name = self._scenario_var.get().strip()
+        if not name or name == "—" or self._match_builtin_scenario_key(name) is not None:
+            return
+        msg = self._on_delete_scenario(name)
+        self._selected_builtin_key = "gaming"
+        self.reload_snapshot()
+        if msg:
+            messagebox.showinfo(t("app_title", self.lang), msg, parent=self.root)
+
     def _on_ping_mode_changed(self, mode_key: str) -> None:
-        self._ping_sub_mode = "cur" if mode_key == "cur" else "srv"
+        if mode_key in ("cur", "srv", "live"):
+            self._ping_sub_mode = mode_key
         _style_pill_group(
             self._ping_mode_shell,
             self._ping_mode_btns,
@@ -2787,12 +3691,160 @@ class MainAppWindow:
             self.pal,
             use_secondary=True,
         )
+        for frame in (self._ping_frame_cur, self._ping_frame_srv, self._ping_frame_live):
+            frame.pack_forget()
         if self._ping_sub_mode == "cur":
-            self._ping_frame_srv.pack_forget()
             self._ping_frame_cur.pack(fill="both", expand=True)
-        else:
-            self._ping_frame_cur.pack_forget()
+        elif self._ping_sub_mode == "srv":
             self._ping_frame_srv.pack(fill="both", expand=True)
+        else:
+            self._refresh_live_targets()
+            self._ping_frame_live.pack(fill="both", expand=True)
+            self._draw_live_chart()
+
+    def _refresh_live_targets(self) -> None:
+        choices: dict[str, tuple[str, int | None]] = {
+            "Cloudflare (1.1.1.1:443)": ("1.1.1.1", 443),
+            "Google (8.8.8.8:443)": ("8.8.8.8", 443),
+            "Discord (discord.com:443)": ("discord.com", 443),
+        }
+        for srv in self._ping_servers:
+            lbl = f"{srv.name} ({srv.address_label()})"
+            choices[lbl] = (srv.host, srv.port)
+        self._live_targets_map = choices
+        vals = list(choices.keys())
+        self._live_target_combo.configure(values=vals)
+        if self._live_target_var.get() not in choices and vals:
+            self._live_target_var.set(vals[0])
+
+    def _toggle_live_monitor(self) -> None:
+        if self._live_running:
+            self._stop_live_monitor()
+        else:
+            self._start_live_monitor()
+
+    def _start_live_monitor(self) -> None:
+        sel = self._live_target_var.get().strip()
+        if sel in self._live_targets_map:
+            host, port = self._live_targets_map[sel]
+        else:
+            parsed = parse_server_input(sel, sel)
+            if parsed is None:
+                return
+            host, port = parsed.host, parsed.port
+
+        self._live_running = True
+        self._live_stop_event.clear()
+        self._live_toggle_btn.configure(
+            text=t("ping_live_stop", self.lang),
+            fg_color=pal.danger if (pal := self.pal) else "#EF4444",
+            hover_color=self.pal.danger_hover,
+            text_color="#FFFFFF",
+        )
+
+        def _worker() -> None:
+            while not self._live_stop_event.is_set() and self._alive:
+                rtt, _ = single_ping_probe(host, port, timeout_s=1.5)
+                if self._live_stop_event.is_set() or not self._alive:
+                    break
+
+                def _push(val: float | None = rtt) -> None:
+                    if not self._alive:
+                        return
+                    self._live_samples.append(val)
+                    del self._live_samples[:-60]
+                    self._draw_live_chart()
+                    self._update_live_stats()
+
+                self._safe_after(_push)
+                self._live_stop_event.wait(timeout=1.0)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_live_monitor(self) -> None:
+        self._live_running = False
+        self._live_stop_event.set()
+        if self._alive:
+            self._live_toggle_btn.configure(
+                text=t("ping_live_start", self.lang),
+                fg_color=self.pal.accent,
+                hover_color=self.pal.accent_hover,
+                text_color=self.pal.accent_text,
+            )
+
+    def _clear_live_monitor(self) -> None:
+        self._live_samples.clear()
+        self._draw_live_chart()
+        self._update_live_stats()
+
+    def _update_live_stats(self) -> None:
+        if not self._live_samples:
+            self._live_stats_lbl.configure(text=t("ping_live_waiting", self.lang))
+            return
+        total = len(self._live_samples)
+        valid = [v for v in self._live_samples if v is not None]
+        loss_pct = round((total - len(valid)) * 100 / total)
+        last_val = self._live_samples[-1]
+        last_txt = _fmt_ms(last_val) if last_val is not None else t("ping_live_timeout", self.lang)
+        if valid:
+            mn = _fmt_ms(min(valid))
+            av = _fmt_ms(sum(valid) / len(valid))
+            mx = _fmt_ms(max(valid))
+            jt = _fmt_ms(calc_jitter(valid))
+        else:
+            mn = av = mx = jt = "—"
+        self._live_stats_lbl.configure(
+            text=t(
+                "ping_live_stats_fmt",
+                self.lang,
+                last=last_txt,
+                min=mn,
+                avg=av,
+                max=mx,
+                jitter=jt,
+                loss=loss_pct,
+            )
+        )
+
+    def _draw_live_chart(self) -> None:
+        if not self._alive:
+            return
+        c = self._live_canvas
+        pal = self.pal
+        c.configure(bg=pal.card_bg)
+        c.delete("all")
+        w = max(200, int(c.winfo_width() or 760))
+        h = max(140, int(c.winfo_height() or 220))
+        pad_l, pad_r, pad_t, pad_b = 46, 14, 14, 22
+        plot_w = max(40, w - pad_l - pad_r)
+        plot_h = max(40, h - pad_t - pad_b)
+
+        valid = [v for v in self._live_samples if v is not None]
+        max_ms = max(100.0, max(valid) * 1.2) if valid else 120.0
+        for frac in (0.0, 0.5, 1.0):
+            y = pad_t + plot_h * frac
+            c.create_line(pad_l, y, w - pad_r, y, fill=pal.border, dash=(3, 3))
+            lbl_ms = round(max_ms * (1.0 - frac))
+            c.create_text(pad_l - 6, y, text=f"{lbl_ms}", fill=pal.text_muted, anchor="e", font=("Consolas", 9))
+
+        n = len(self._live_samples)
+        if n == 0:
+            return
+        slots = max(n - 1, 1)
+        prev_pt: tuple[float, float] | None = None
+        for idx, val in enumerate(self._live_samples):
+            x = pad_l + (idx / max(59, slots)) * plot_w
+            if val is None:
+                c.create_oval(x - 3, pad_t + plot_h - 3, x + 3, pad_t + plot_h + 3, fill=pal.ping_bad, outline="")
+                prev_pt = None
+                continue
+            ratio = min(1.0, max(0.0, val / max_ms))
+            y = pad_t + plot_h * (1.0 - ratio)
+            if prev_pt is not None:
+                c.create_line(prev_pt[0], prev_pt[1], x, y, fill=pal.accent, width=2)
+            dot_col = pal.ping_good if val < 70 else (pal.ping_med if val < 150 else pal.ping_bad)
+            c.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5, fill=dot_col, outline="")
+            prev_pt = (x, y)
 
     def _load_snapshot_into_widgets(self, snap: dict[str, Any]) -> None:
         self._except_apps = [
@@ -2818,6 +3870,7 @@ class MainAppWindow:
                     servers.append(srv)
         self._ping_servers = servers
         self._render_ping_servers()
+        self._refresh_live_targets()
 
         history: list[CurrentVpnProbe] = []
         for raw in snap.get("ping_history", []):
@@ -2837,17 +3890,47 @@ class MainAppWindow:
         self._ignored_exes = [str(p) for p in snap.get("ignored_exes", []) if str(p).strip()]
         self._render_ignored_list()
 
+        self._scenario_names = [str(n) for n in snap.get("scenario_names", []) if str(n).strip()]
+        raw_counts = snap.get("scenario_counts", {})
+        self._scenario_counts = (
+            {str(k): int(v) for k, v in raw_counts.items()}
+            if isinstance(raw_counts, dict)
+            else {}
+        )
+        self._refresh_scenario_menu()
+
         self._autostart_var.set(bool(snap.get("autostart_enabled", False)))
         self._auto_remove_var.set(bool(snap.get("auto_remove_deleted", True)))
         self._restart_auto_remove_var.set(bool(snap.get("restart_on_auto_remove", False)))
         self._dnd_var.set(bool(snap.get("dnd_fullscreen", True)))
         self._check_updates_var.set(bool(snap.get("check_updates", True)))
+        self._reactive_watch_var.set(bool(snap.get("reactive_watch", True)))
+        self._vpn_drop_var.set(bool(snap.get("notify_vpn_drop", True)))
+        self._hotkey_var.set(bool(snap.get("global_hotkey_enabled", False)))
         interval_min = max(1, round(int(snap.get("poll_interval_seconds", 3600)) / 60))
         self._interval_var.set(str(interval_min))
+
+    def _refresh_scenario_menu(self) -> None:
+        builtin_labels = [t(BUILTIN_SCENARIOS[k]["title_key"], self.lang) for k in BUILTIN_SCENARIO_KEYS]
+        options = [*builtin_labels, *self._scenario_names]
+        self._scenario_menu.configure(values=options)
+        if self._selected_builtin_key in BUILTIN_SCENARIOS:
+            target = t(BUILTIN_SCENARIOS[self._selected_builtin_key]["title_key"], self.lang)
+            if self._scenario_var.get() != target:
+                self._scenario_var.set(target)
+        else:
+            cur = self._scenario_var.get()
+            if cur not in options:
+                self._selected_builtin_key = "gaming"
+                self._scenario_var.set(options[0])
+            else:
+                self._selected_builtin_key = self._match_builtin_scenario_key(cur)
+        self._update_scenario_description()
 
     def _render_bypass_table(self) -> None:
         self._bypass_tree.delete(*self._bypass_tree.get_children())
         self._shown_bypass_paths.clear()
+        dead_set = {p.lower() for p in find_removed_except_apps(self._except_apps)}
         query = self._bypass_search_var.get().strip().lower()
         sorted_entries = sorted(
             self._except_apps,
@@ -2862,9 +3945,12 @@ class MainAppWindow:
             app_name = str(entry.get("appName", "")).strip() or os.path.basename(win_path)
             if query and query not in app_name.lower() and query not in win_path.lower():
                 continue
+            is_dead = win_path.lower() in dead_set
             idx = len(self._shown_bypass_paths)
             self._shown_bypass_paths.append(win_path)
-            self._bypass_tree.insert("", tk.END, iid=str(idx), values=(app_name, win_path))
+            disp_name = f"⚠ {app_name}" if is_dead else app_name
+            tags = ("dead_path",) if is_dead else ()
+            self._bypass_tree.insert("", tk.END, iid=str(idx), values=(disp_name, win_path), tags=tags)
         self._bypass_count_lbl.configure(
             text=t(
                 "bypass_count_lbl",
@@ -2925,6 +4011,18 @@ class MainAppWindow:
             text=t("bypass_added_msg", self.lang, added=added, total=total)
         )
         self._reload_except_apps_from_snapshot()
+
+    def _on_bypass_clean_dead_clicked(self) -> None:
+        if self._on_clean_dead_bypass is None:
+            return
+        removed, total = self._on_clean_dead_bypass()
+        if removed > 0:
+            self._bypass_status_lbl.configure(
+                text=t("bypass_dead_cleaned_msg", self.lang, removed=removed, total=total)
+            )
+            self._reload_except_apps_from_snapshot()
+        else:
+            self._bypass_status_lbl.configure(text=t("bypass_no_dead_msg", self.lang))
 
     def _on_bypass_remove_selected(self) -> None:
         if self._on_remove_bypass_paths is None:
@@ -3200,6 +4298,7 @@ class MainAppWindow:
         if added > 0:
             self._on_save_ping_servers(list(self._ping_servers))
             self._render_ping_servers()
+            self._refresh_live_targets()
             self.refresh_stats()
         return added
 
@@ -3224,7 +4323,7 @@ class MainAppWindow:
     def _on_import_conf_files(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self.root,
-            title=t("ping_browse_conf_title", lang=self.lang),
+            title=t("ping_browse_conf_title", self.lang),
             filetypes=[
                 (t("ping_filter_conf", self.lang), "*.conf"),
                 (t("browse_filter_all", self.lang), "*.*"),
@@ -3267,6 +4366,7 @@ class MainAppWindow:
                 self._ping_results.pop(self._srv_key(removed), None)
         self._on_save_ping_servers(list(self._ping_servers))
         self._render_ping_servers()
+        self._refresh_live_targets()
         self.refresh_stats()
 
     def _on_ping_all_servers(self) -> None:
@@ -3446,6 +4546,9 @@ class MainAppWindow:
             self.lang,
             bool(self._dnd_var.get()),
             bool(self._check_updates_var.get()),
+            bool(self._reactive_watch_var.get()),
+            bool(self._vpn_drop_var.get()),
+            bool(self._hotkey_var.get()),
         )
         if show_feedback:
             self._settings_status_lbl.configure(text=t("settings_saved_msg", self.lang))
@@ -3489,6 +4592,10 @@ class MainAppWindow:
                 text_color=pal.success if idx == 1 else pal.text_primary
             )
 
+        self._split_warn_banner.configure(fg_color=pal.badge_primary_bg, border_color=pal.danger)
+        self._split_warn_lbl.configure(text_color=pal.ping_bad)
+        self._split_warn_btn.configure(fg_color=pal.danger, hover_color=pal.danger_hover)
+
         self._pending_banner.configure(fg_color=pal.badge_secondary_bg, border_color=pal.secondary)
         self._pending_banner_lbl.configure(text_color=pal.text_primary)
         self._pending_banner_btn.configure(
@@ -3503,12 +4610,42 @@ class MainAppWindow:
         )
         self._home_status_sep.configure(fg_color=pal.border)
         self._amnezia_status_lbl.configure(text_color=pal.text_primary)
-        self._amnezia_restart_btn.configure(
+        for btn in (self._amnezia_restart_btn, self._home_activity_btn):
+            btn.configure(
+                fg_color=pal.input_bg,
+                hover_color=pal.card_hover,
+                border_color=pal.border,
+                text_color=pal.text_primary,
+            )
+        self._home_diag_btn.configure(
             fg_color=pal.input_bg,
             hover_color=pal.card_hover,
             border_color=pal.border,
+            text_color=pal.secondary,
+        )
+
+        self._scenario_card.configure(fg_color=pal.card_bg, border_color=pal.border)
+        self._scenario_lbl.configure(text_color=pal.text_muted)
+        self._scenario_menu.configure(
+            fg_color=pal.input_bg,
+            button_color=pal.border,
+            button_hover_color=pal.card_hover,
+            dropdown_fg_color=pal.card_bg,
+            dropdown_hover_color=pal.card_hover,
+            dropdown_text_color=pal.text_primary,
             text_color=pal.text_primary,
         )
+        self._scenario_apply_btn.configure(
+            fg_color=pal.accent, hover_color=pal.accent_hover, text_color=pal.accent_text
+        )
+        self._scenario_save_btn.configure(
+            fg_color=pal.input_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.text_primary
+        )
+        self._scenario_delete_btn.configure(
+            fg_color=pal.input_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.ping_bad
+        )
+        self._scenario_desc_lbl.configure(text_color=pal.text_muted)
+
         self._home_actions_title_lbl.configure(text_color=pal.text_muted)
         self._home_hint_lbl.configure(text_color=pal.text_muted)
 
@@ -3525,17 +4662,21 @@ class MainAppWindow:
             d_lbl.configure(text_color=pal.text_muted)
             cta.configure(fg_color=cta_bg, hover_color=pal.card_hover, text_color=cta_fg)
 
-        # Вкладка 1: Без VPN (Bypass)
+        # Вкладка 1: Без VPN
         self._bypass_header_lbl.configure(text_color=pal.text_primary)
         self._bypass_search_entry.configure(
             fg_color=pal.input_bg, border_color=pal.border, text_color=pal.text_primary
         )
-        self._bypass_count_lbl.configure(text_color=pal.text_muted)
+        for lbl in (self._bypass_count_lbl, self._bypass_dnd_lbl):
+            lbl.configure(text_color=pal.text_muted)
         self._bypass_add_exe_btn.configure(
             fg_color=pal.accent, hover_color=pal.accent_hover, text_color=pal.accent_text
         )
         self._bypass_from_running_btn.configure(
             fg_color=pal.card_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.text_primary
+        )
+        self._bypass_clean_dead_btn.configure(
+            fg_color=pal.card_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.ping_med
         )
         self._bypass_move_vpn_btn.configure(
             fg_color=pal.card_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.secondary
@@ -3544,6 +4685,7 @@ class MainAppWindow:
             fg_color=pal.card_bg, hover_color=pal.card_hover, border_color=pal.border, text_color=pal.ping_bad
         )
         self._bypass_wrap.configure(fg_color=pal.card_bg, border_color=pal.border)
+        self._bypass_tree.tag_configure("dead_path", foreground=pal.ping_bad)
         self._bypass_restart_sw.configure(
             progress_color=pal.accent, button_color=pal.text_primary, text_color=pal.text_primary
         )
@@ -3579,8 +4721,8 @@ class MainAppWindow:
             pal,
             use_secondary=True,
         )
-        self._ping_status_lbl.configure(text_color=pal.text_muted)
-        self._ping_cur_desc_lbl.configure(text_color=pal.text_muted)
+        for lbl in (self._ping_status_lbl, self._ping_cur_desc_lbl, self._ping_srv_desc_lbl, self._srv_hint_lbl, self._ping_live_desc_lbl):
+            lbl.configure(text_color=pal.text_muted)
         self._ping_cur_btn.configure(
             fg_color=pal.accent, hover_color=pal.accent_hover, text_color=pal.accent_text
         )
@@ -3592,7 +4734,6 @@ class MainAppWindow:
         self._cur_tree.tag_configure("ping_medium", foreground=pal.ping_med)
         self._cur_tree.tag_configure("ping_bad", foreground=pal.ping_bad)
 
-        self._ping_srv_desc_lbl.configure(text_color=pal.text_muted)
         self._srv_name_entry.configure(
             fg_color=pal.input_bg, border_color=pal.border, text_color=pal.text_primary
         )
@@ -3602,8 +4743,7 @@ class MainAppWindow:
         self._srv_add_btn.configure(
             fg_color=pal.accent, hover_color=pal.accent_hover, text_color=pal.accent_text
         )
-        self._srv_hint_lbl.configure(text_color=pal.text_muted)
-        for btn in (self._srv_import_conf_btn, self._srv_import_dir_btn):
+        for btn in (self._srv_import_conf_btn, self._srv_import_dir_btn, self._live_clear_btn):
             btn.configure(
                 fg_color=pal.card_bg,
                 hover_color=pal.card_hover,
@@ -3624,6 +4764,28 @@ class MainAppWindow:
         self._srv_tree.tag_configure("ping_medium", foreground=pal.ping_med)
         self._srv_tree.tag_configure("ping_bad", foreground=pal.ping_bad)
         self._srv_tree.tag_configure("ping_idle", foreground=pal.text_muted)
+
+        self._live_target_combo.configure(
+            fg_color=pal.input_bg,
+            border_color=pal.border,
+            button_color=pal.border,
+            button_hover_color=pal.card_hover,
+            dropdown_fg_color=pal.card_bg,
+            dropdown_hover_color=pal.card_hover,
+            dropdown_text_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        if self._live_running:
+            self._live_toggle_btn.configure(
+                fg_color=pal.danger, hover_color=pal.danger_hover, text_color="#FFFFFF"
+            )
+        else:
+            self._live_toggle_btn.configure(
+                fg_color=pal.accent, hover_color=pal.accent_hover, text_color=pal.accent_text
+            )
+        self._live_wrap.configure(fg_color=pal.card_bg, border_color=pal.border)
+        self._live_stats_lbl.configure(text_color=pal.text_primary)
+        self._draw_live_chart()
 
         # Вкладка 4: Настройки
         for lbl in (
@@ -3648,6 +4810,9 @@ class MainAppWindow:
             self._settings_auto_remove_sw,
             self._settings_restart_auto_remove_sw,
             self._settings_dnd_sw,
+            self._settings_reactive_sw,
+            self._settings_vpn_drop_sw,
+            self._settings_hotkey_sw,
             self._settings_check_updates_sw,
         ):
             sw.configure(
@@ -3686,6 +4851,7 @@ class MainAppWindow:
             self._btn_import_profile,
             self._settings_open_cfg_btn,
             self._settings_open_dir_btn,
+            self._btn_activity_log,
         ):
             btn.configure(
                 fg_color=pal.input_bg,
@@ -3696,6 +4862,7 @@ class MainAppWindow:
         self._btn_check_updates.configure(
             fg_color=pal.secondary, hover_color=pal.secondary_hover, text_color=pal.secondary_text
         )
+        self._btn_install_update.configure(fg_color=pal.success, hover_color=pal.success_hover)
         self._settings_quit_btn.configure(fg_color=pal.danger, hover_color=pal.danger_hover)
 
     def set_theme(self, theme: str, notify_callback: bool = True) -> None:
@@ -3732,14 +4899,25 @@ class MainAppWindow:
             cta.configure(text=t(b_key, self.lang))
         self._home_hint_lbl.configure(text=t("home_hide_hint", self.lang))
         self._pending_banner_btn.configure(text=t("pending_banner_btn", self.lang))
+        self._split_warn_lbl.configure(text=t("split_warn_text", self.lang))
+        self._split_warn_btn.configure(text=t("split_warn_fix_btn", self.lang))
+        self._home_diag_btn.configure(text=t("btn_diagnostics", self.lang))
+        self._home_activity_btn.configure(text=t("btn_activity_log", self.lang))
+        self._scenario_lbl.configure(text=t("scenario_lbl", self.lang))
+        self._scenario_apply_btn.configure(text=t("scenario_btn_apply", self.lang))
+        self._scenario_save_btn.configure(text=t("scenario_btn_save", self.lang))
+        self._scenario_delete_btn.configure(text=t("scenario_btn_delete", self.lang))
+        self._refresh_scenario_menu()
 
-        # Вкладка 1: Без VPN (Bypass)
+        # Вкладка 1: Без VPN
         self._bypass_header_lbl.configure(text=t("bypass_header", self.lang))
         self._bypass_search_entry.configure(placeholder_text=t("bypass_search_placeholder", self.lang))
         self._bypass_add_exe_btn.configure(text=t("bypass_btn_add_exe", self.lang))
         self._bypass_from_running_btn.configure(text=t("bypass_btn_from_running", self.lang))
+        self._bypass_clean_dead_btn.configure(text=t("bypass_btn_clean_dead", self.lang))
         self._bypass_move_vpn_btn.configure(text=t("bypass_btn_move_to_vpn", self.lang))
         self._bypass_remove_btn.configure(text=t("bypass_btn_remove", self.lang))
+        self._bypass_dnd_lbl.configure(text=t("dnd_drop_hint", self.lang))
         self._bypass_restart_sw.configure(text=t("bypass_restart_cb", self.lang))
         self._bypass_tree.heading("app", text=t("bypass_col_app", self.lang))
         self._bypass_tree.heading("path", text=t("bypass_col_path", self.lang))
@@ -3764,6 +4942,7 @@ class MainAppWindow:
         # Вкладка 3: Тест пинга
         self._ping_mode_btns["cur"].configure(text=t("ping_tab_current", self.lang))
         self._ping_mode_btns["srv"].configure(text=t("ping_tab_servers", self.lang))
+        self._ping_mode_btns["live"].configure(text=t("ping_tab_live", self.lang))
         _style_pill_group(
             self._ping_mode_shell,
             self._ping_mode_btns,
@@ -3811,6 +4990,13 @@ class MainAppWindow:
         self._srv_tree.heading("method", text=t("ping_col_method", self.lang))
         self._render_ping_servers()
 
+        self._ping_live_desc_lbl.configure(text=t("ping_live_desc", self.lang))
+        self._live_toggle_btn.configure(
+            text=t("ping_live_stop", self.lang) if self._live_running else t("ping_live_start", self.lang)
+        )
+        self._live_clear_btn.configure(text=t("ping_live_clear", self.lang))
+        self._update_live_stats()
+
         # Вкладка 4: Настройки
         self._settings_general_title.configure(text=t("settings_section_general", self.lang).upper())
         self._settings_autostart_sw.configure(text=t("settings_autostart_cb", self.lang))
@@ -3821,6 +5007,9 @@ class MainAppWindow:
             text=t("settings_restart_auto_remove_cb", self.lang)
         )
         self._settings_dnd_sw.configure(text=t("settings_dnd_cb", self.lang))
+        self._settings_reactive_sw.configure(text=t("settings_reactive_watch_cb", self.lang))
+        self._settings_vpn_drop_sw.configure(text=t("settings_vpn_drop_cb", self.lang))
+        self._settings_hotkey_sw.configure(text=t("settings_hotkey_cb", self.lang))
         self._settings_check_updates_sw.configure(text=t("settings_check_updates_cb", self.lang))
         self._settings_lang_lbl.configure(text=t("settings_lang_lbl", self.lang))
         self._settings_theme_lbl.configure(text=t("settings_theme_lbl", self.lang))
@@ -3843,8 +5032,10 @@ class MainAppWindow:
         self._btn_export_profile.configure(text=t("settings_btn_export_profile", self.lang))
         self._btn_import_profile.configure(text=t("settings_btn_import_profile", self.lang))
         self._btn_check_updates.configure(text=t("settings_btn_check_updates", self.lang))
+        self._btn_install_update.configure(text=t("update_btn_install_now", self.lang))
         self._settings_open_cfg_btn.configure(text=t("settings_btn_open_config", self.lang))
         self._settings_open_dir_btn.configure(text=t("settings_btn_open_folder", self.lang))
+        self._btn_activity_log.configure(text=t("btn_activity_log", self.lang))
         self._settings_quit_btn.configure(text=t("settings_btn_quit_app", self.lang))
         self._tools_status_lbl.configure(text="")
 
@@ -3853,7 +5044,7 @@ class MainAppWindow:
             self._on_change_language(self.lang)
 
     def refresh_stats(self) -> None:
-        """Обновить KPI-карточки, баннер DND и живой статус AmneziaVPN."""
+        """Обновить KPI-карточки, баннеры DND/Split-Tunnel и живой статус AmneziaVPN."""
         if not self._alive:
             return
         snap = self._get_snapshot()
@@ -3865,6 +5056,15 @@ class MainAppWindow:
         self._kpi_value_labels[1].configure(text=str(vpn_cnt))
         self._kpi_value_labels[2].configure(text=str(srv_cnt))
 
+        health = snap.get("split_tunnel_health")
+        if isinstance(health, SplitTunnelHealth) and not health.ok:
+            if not self._split_warn_banner.winfo_ismapped():
+                self._split_warn_banner.pack(
+                    fill="x", pady=(0, 8), before=self._home_status_card
+                )
+        else:
+            self._split_warn_banner.pack_forget()
+
         pending_cnt = int(snap.get("pending_count", 0))
         if pending_cnt > 0:
             self._pending_banner_lbl.configure(
@@ -3872,7 +5072,7 @@ class MainAppWindow:
             )
             if not self._pending_banner.winfo_ismapped():
                 self._pending_banner.pack(
-                    fill="x", pady=(0, 10), before=self._home_status_card
+                    fill="x", pady=(0, 8), before=self._home_status_card
                 )
         else:
             self._pending_banner.pack_forget()
@@ -3915,6 +5115,13 @@ class MainAppWindow:
         self._amnezia_status_lbl.configure(text=status_txt)
         self._amnezia_restart_btn.configure(text=btn_txt)
 
+    def reload_snapshot(self) -> None:
+        """Перечитать снимок состояния во все виджеты и обновить главную страницу."""
+        if not self._alive:
+            return
+        self._load_snapshot_into_widgets(self._get_snapshot())
+        self.refresh_stats()
+
     def select_tab(self, index: int) -> None:
         if not (0 <= index < len(self._pages)):
             return
@@ -3942,6 +5149,7 @@ class MainAppWindow:
     def hide(self) -> None:
         if not self._alive:
             return
+        self._stop_live_monitor()
         self.root.withdraw()
 
     def run(self) -> None:
@@ -3951,6 +5159,11 @@ class MainAppWindow:
         if not self._alive:
             return
         self._alive = False
+        self._live_stop_event.set()
+        try:
+            self._drop_target.detach()
+        except Exception:
+            pass
         try:
             self.root.quit()
         except tk.TclError:

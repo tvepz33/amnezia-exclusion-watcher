@@ -6,14 +6,18 @@ import ctypes
 import json
 import os
 import re
+import subprocess
+import tempfile
+import threading
 import urllib.request
+import winreg
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 GITHUB_REPO = "tvepz33/amnezia-exclusion-watcher"
 
 VPN_APP_PRESETS: dict[str, dict[str, list[str]]] = {
@@ -45,6 +49,148 @@ VPN_APP_PRESETS: dict[str, dict[str, list[str]]] = {
     },
 }
 
+STREAMING_BYPASS_EXES: frozenset[str] = frozenset(
+    {
+        "obs64.exe",
+        "obs32.exe",
+        "streamlabs obs.exe",
+        "streamlabs desktop.exe",
+        "xsplit.core.exe",
+        "medal.exe",
+        "action.exe",
+        "bandicam.exe",
+        "voicemeeter.exe",
+        "voicemeeterpro.exe",
+        "voicemeeter8.exe",
+        "voicemeeter8x64.exe",
+        "streamdeck.exe",
+        "nvidia broadcast.exe",
+        "nvidia share.exe",
+    }
+)
+
+DOWNLOADER_BYPASS_EXES: frozenset[str] = frozenset(
+    {
+        "qbittorrent.exe",
+        "utorrent.exe",
+        "bittorrent.exe",
+        "deluge.exe",
+        "transmission-qt.exe",
+        "onedrive.exe",
+        "yandexdisk2.exe",
+        "yandexdisk.exe",
+        "cloudmailru.exe",
+        "disk-o.exe",
+        "megasync.exe",
+        "idm.exe",
+        "idman.exe",
+        "fdm.exe",
+    }
+)
+
+_GAMING_VPN_EXES = [
+    "chrome.exe",
+    "firefox.exe",
+    "msedge.exe",
+    "opera.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "browser.exe",
+    "telegram.exe",
+    "discord.exe",
+    "whatsapp.exe",
+    "spotify.exe",
+]
+_GAMING_VPN_SUBSTRINGS = [
+    "\\google\\chrome\\",
+    "\\telegram desktop\\",
+    "\\discord\\",
+    "\\mozilla firefox\\",
+    "\\microsoft\\edge\\",
+    "\\brave-browser\\",
+    "\\opera\\",
+    "\\vivaldi\\",
+    "\\yandexbrowser\\",
+    "\\spotify\\",
+]
+
+BUILTIN_SCENARIO_KEYS: tuple[str, ...] = ("gaming", "streaming", "classic", "work", "all_vpn")
+
+BUILTIN_SCENARIOS: dict[str, dict[str, Any]] = {
+    "gaming": {
+        "title_key": "scenario_builtin_gaming",
+        "desc_key": "scenario_builtin_gaming_desc",
+        "bypass_mode": "games",
+        "vpn_exes": list(_GAMING_VPN_EXES),
+        "vpn_keywords": ["spotify"],
+        "vpn_substrings": list(_GAMING_VPN_SUBSTRINGS),
+    },
+    "streaming": {
+        "title_key": "scenario_builtin_streaming",
+        "desc_key": "scenario_builtin_streaming_desc",
+        "bypass_mode": "games_and_streaming",
+        "vpn_exes": list(_GAMING_VPN_EXES),
+        "vpn_keywords": ["spotify"],
+        "vpn_substrings": list(_GAMING_VPN_SUBSTRINGS),
+    },
+    "classic": {
+        "title_key": "scenario_builtin_classic",
+        "desc_key": "scenario_builtin_classic_desc",
+        "bypass_mode": "all_watch_dirs",
+        "vpn_exes": ["chrome.exe", "telegram.exe", "discord.exe"],
+        "vpn_keywords": [],
+        "vpn_substrings": ["\\google\\chrome\\", "\\telegram desktop\\", "\\discord\\"],
+    },
+    "work": {
+        "title_key": "scenario_builtin_work",
+        "desc_key": "scenario_builtin_work_desc",
+        "bypass_mode": "downloaders_only",
+        "vpn_exes": [
+            "chrome.exe",
+            "firefox.exe",
+            "msedge.exe",
+            "opera.exe",
+            "brave.exe",
+            "vivaldi.exe",
+            "browser.exe",
+            "telegram.exe",
+            "discord.exe",
+            "whatsapp.exe",
+            "slack.exe",
+            "notion.exe",
+            "zoom.exe",
+            "teams.exe",
+            "ms-teams.exe",
+            "code.exe",
+            "cursor.exe",
+            "spotify.exe",
+        ],
+        "vpn_keywords": ["chatgpt", "claude", "notion", "figma", "github", "cursor", "openai"],
+        "vpn_substrings": [
+            "\\google\\chrome\\",
+            "\\telegram desktop\\",
+            "\\discord\\",
+            "\\mozilla firefox\\",
+            "\\microsoft\\edge\\",
+            "\\brave-browser\\",
+            "\\opera\\",
+            "\\vivaldi\\",
+            "\\yandexbrowser\\",
+            "\\spotify\\",
+            "\\microsoft vs code\\",
+            "\\cursor\\",
+        ],
+    },
+    "all_vpn": {
+        "title_key": "scenario_builtin_all_vpn",
+        "desc_key": "scenario_builtin_all_vpn_desc",
+        "bypass_mode": "empty",
+        "vpn_exes": None,
+        "vpn_keywords": None,
+        "vpn_substrings": None,
+    },
+}
+
 PROFILE_CONFIG_KEYS = (
     "language",
     "theme",
@@ -53,6 +199,10 @@ PROFILE_CONFIG_KEYS = (
     "restart_on_auto_remove",
     "dnd_fullscreen",
     "check_updates",
+    "reactive_watch",
+    "notify_vpn_drop",
+    "global_hotkey_enabled",
+    "scenario_profiles",
     "watch_dirs",
     "protected_exe_names",
     "protected_keywords",
@@ -470,3 +620,509 @@ def import_profile(path: str | Path) -> dict[str, Any]:
         "except_apps": except_out,
         "ignored_exes": ignored_out,
     }
+
+
+@dataclass(frozen=True)
+class NetworkDiagnostics:
+    """Сводка сетевой диагностики и статуса split-tunneling."""
+
+    ip: str
+    location: str
+    dns_servers: list[str]
+    amnezia_status: AmneziaStatus
+    split_tunnel_ok: bool
+    split_tunnel_enabled: str
+    route_mode: int | None
+
+
+@dataclass(frozen=True)
+class ActivityEvent:
+    """Событие журнала активности утилиты."""
+
+    timestamp: str
+    kind: str
+    summary: str
+    count: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "timestamp": self.timestamp,
+            "kind": self.kind,
+            "summary": self.summary,
+            "count": self.count,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ActivityEvent | None:
+        if not isinstance(data, dict):
+            return None
+        ts = str(data.get("timestamp", "")).strip()
+        kind = str(data.get("kind", "")).strip()
+        summary = str(data.get("summary", "")).strip()
+        if not ts or not kind:
+            return None
+        try:
+            count = int(data.get("count", 0))
+        except (TypeError, ValueError):
+            count = 0
+        return cls(timestamp=ts, kind=kind, summary=summary, count=count)
+
+
+class ActivityLog:
+    """Потокобезопасный кольцевой журнал событий, сохраняемый в events.json."""
+
+    def __init__(self, path: str | Path, max_events: int = 200) -> None:
+        self.path = Path(path)
+        self.max_events = max(1, int(max_events))
+        self._lock = threading.Lock()
+        self._events: list[ActivityEvent] = self._load_initial()
+
+    def _load_initial(self) -> list[ActivityEvent]:
+        if not self.path.is_file():
+            return []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        parsed: list[ActivityEvent] = []
+        for item in raw:
+            ev = ActivityEvent.from_dict(item)
+            if ev is not None:
+                parsed.append(ev)
+        return parsed[: self.max_events]
+
+    def _save_locked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = [ev.to_dict() for ev in self._events[: self.max_events]]
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def record(self, kind: str, summary: str, count: int = 0) -> ActivityEvent:
+        """Записать новое событие в начало журнала."""
+        ev = ActivityEvent(
+            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            kind=str(kind),
+            summary=str(summary),
+            count=int(count),
+        )
+        with self._lock:
+            self._events.insert(0, ev)
+            del self._events[self.max_events :]
+            self._save_locked()
+        return ev
+
+    def list_events(self) -> list[ActivityEvent]:
+        with self._lock:
+            return list(self._events)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+            self._save_locked()
+
+
+def download_update_exe(
+    download_url: str,
+    dest_path: str | Path,
+    on_progress: Callable[[int, int], None] | None = None,
+    timeout_s: float = 60.0,
+) -> Path:
+    """Скачать новый .exe релиз, отслеживая прогресс, и проверить PE-сигнатуру MZ."""
+    target = Path(dest_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(
+        download_url,
+        headers={"User-Agent": f"AmneziaExclusionWatcher/{APP_VERSION}"},
+    )
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp, target.open("wb") as out:
+        raw_total = resp.headers.get("Content-Length") or "0"
+        total = int(raw_total) if str(raw_total).isdigit() else 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if on_progress is not None:
+                on_progress(downloaded, total)
+
+    size = target.stat().st_size if target.is_file() else 0
+    if size < 1_000_000:
+        raise ValueError(f"Скачанный файл слишком мал ({size} байт)")
+    with target.open("rb") as fh:
+        magic = fh.read(2)
+    if magic != b"MZ":
+        raise ValueError("Скачанный файл не является корректным исполняемым PE (.exe)")
+    return target
+
+
+def launch_self_update_script(
+    new_exe: str | Path,
+    current_exe: str | Path,
+    pid: int,
+) -> Path:
+    """Создать .cmd-скрипт замены текущего .exe после выхода процесса и запустить его в фоне."""
+    cmd_path = Path(tempfile.gettempdir()) / "amnezia_self_update.cmd"
+    src = str(Path(new_exe))
+    dst = str(Path(current_exe))
+    script = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        ":waitloop\r\n"
+        f'tasklist /FI "PID eq {int(pid)}" /NH | findstr /R "\\<{int(pid)}\\>" >nul\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto waitloop\r\n"
+        ")\r\n"
+        "set /a tries=0\r\n"
+        ":copyloop\r\n"
+        f'move /y "{src}" "{dst}" >nul 2>nul\r\n'
+        "if errorlevel 1 (\r\n"
+        "  set /a tries+=1\r\n"
+        "  if %tries% lss 10 (\r\n"
+        "    timeout /t 1 /nobreak >nul\r\n"
+        "    goto copyloop\r\n"
+        "  )\r\n"
+        "  exit /b 1\r\n"
+        ")\r\n"
+        f'start "" "{dst}"\r\n'
+        'del "%~f0"\r\n'
+    )
+    cmd_path.write_text(script, encoding="utf-8")
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(cmd_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+    return cmd_path
+
+
+def get_active_dns_servers() -> list[str]:
+    """Прочитать настроенные DNS-серверы из интерфейсов Tcpip в реестре Windows."""
+    reg_root = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+    servers: list[str] = []
+    seen: set[str] = set()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_root, 0, winreg.KEY_READ) as root_key:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root_key, idx)
+                except OSError:
+                    break
+                idx += 1
+                try:
+                    with winreg.OpenKey(root_key, sub_name, 0, winreg.KEY_READ) as iface_key:
+                        for val_name in ("NameServer", "DhcpNameServer"):
+                            try:
+                                raw, _ = winreg.QueryValueEx(iface_key, val_name)
+                            except OSError:
+                                continue
+                            if not isinstance(raw, str):
+                                continue
+                            for token in re.split(r"[\s,;]+", raw.strip()):
+                                addr = token.strip()
+                                if not addr or addr == "0.0.0.0":
+                                    continue
+                                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", addr) or ":" in addr:
+                                    low = addr.lower()
+                                    if low not in seen:
+                                        seen.add(low)
+                                        servers.append(addr)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return servers
+
+
+def resolve_shortcut_lnk(lnk_path: str | Path) -> str | None:
+    """Извлечь путь к целевому .exe из Windows-ярлыка (.lnk)."""
+    src = Path(lnk_path)
+    if not src.is_file() or src.suffix.lower() != ".lnk":
+        return None
+    escaped = str(src).replace("'", "''")
+    ps_cmd = (
+        f"$sh = New-Object -ComObject WScript.Shell; "
+        f"$sc = $sh.CreateShortcut('{escaped}'); "
+        f"$sc.TargetPath"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return None
+    target = res.stdout.strip()
+    if target and target.lower().endswith(".exe") and os.path.isfile(target):
+        return os.path.normpath(target).replace("/", "\\")
+    return None
+
+
+def extract_exe_paths_from_drop(paths: list[str]) -> list[str]:
+    """Преобразовать список перетащенных файлов (.exe / .lnk) в уникальные пути .exe."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        item = raw.strip().strip('"')
+        if not item:
+            continue
+        low = item.lower()
+        exe_path: str | None = None
+        if low.endswith(".lnk"):
+            exe_path = resolve_shortcut_lnk(item)
+        elif low.endswith(".exe") and os.path.isfile(item):
+            exe_path = os.path.normpath(item).replace("/", "\\")
+        if exe_path:
+            key = exe_path.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(exe_path)
+    return out
+
+
+class Win32DropTarget:
+    """Поддержка нативного Win32 Drag-and-Drop (WM_DROPFILES) для окна tkinter/CTk."""
+
+    _GWLP_WNDPROC = -4
+    _WM_DROPFILES = 0x0233
+
+    def __init__(self, tk_win: Any, on_drop: Callable[[list[str]], None]) -> None:
+        self._tk_win = tk_win
+        self._on_drop = on_drop
+        self._hwnd = 0
+        self._orig_proc: Any = None
+        self._wndproc_ref: Any = None
+        self._attached = False
+        self._attach()
+
+    def _attach(self) -> None:
+        try:
+            self._tk_win.update_idletasks()
+            u32 = ctypes.windll.user32
+            s32 = ctypes.windll.shell32
+
+            LRESULT = ctypes.c_ssize_t
+            WPARAM = ctypes.c_size_t
+            LPARAM = ctypes.c_ssize_t
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+            u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            u32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            u32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p,
+                wintypes.HWND,
+                wintypes.UINT,
+                WPARAM,
+                LPARAM,
+            ]
+            u32.CallWindowProcW.restype = LRESULT
+            s32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+            s32.DragQueryFileW.argtypes = [
+                ctypes.c_void_p,
+                wintypes.UINT,
+                wintypes.LPWSTR,
+                wintypes.UINT,
+            ]
+            s32.DragQueryFileW.restype = wintypes.UINT
+            s32.DragFinish.argtypes = [ctypes.c_void_p]
+
+            hwnd = u32.GetParent(self._tk_win.winfo_id()) or self._tk_win.winfo_id()
+            if not hwnd:
+                return
+
+            def _wndproc(h: int, msg: int, wp: int, lp: int) -> int:
+                if msg == self._WM_DROPFILES:
+                    hdrop = ctypes.c_void_p(wp)
+                    dropped: list[str] = []
+                    try:
+                        count = s32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                        for idx in range(count):
+                            length = s32.DragQueryFileW(hdrop, idx, None, 0)
+                            buf = ctypes.create_unicode_buffer(length + 1)
+                            s32.DragQueryFileW(hdrop, idx, buf, length + 1)
+                            if buf.value:
+                                dropped.append(buf.value)
+                    finally:
+                        s32.DragFinish(hdrop)
+                    if dropped:
+                        try:
+                            self._tk_win.after(0, lambda p=dropped: self._on_drop(p))
+                        except Exception:
+                            pass
+                    return 0
+                return u32.CallWindowProcW(self._orig_proc, h, msg, wp, lp)
+
+            self._wndproc_ref = WNDPROC(_wndproc)
+            orig = u32.SetWindowLongPtrW(
+                hwnd, self._GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p)
+            )
+            if orig:
+                self._hwnd = hwnd
+                self._orig_proc = orig
+                s32.DragAcceptFiles(hwnd, True)
+                self._attached = True
+        except Exception:
+            self._attached = False
+
+    def detach(self) -> None:
+        if not self._attached or not self._hwnd or not self._orig_proc:
+            return
+        try:
+            ctypes.windll.shell32.DragAcceptFiles(self._hwnd, False)
+            ctypes.windll.user32.SetWindowLongPtrW(
+                self._hwnd, self._GWLP_WNDPROC, self._orig_proc
+            )
+        except Exception:
+            pass
+        self._attached = False
+        self._wndproc_ref = None
+        self._orig_proc = None
+
+
+def snapshot_install_footprint(watch_dirs: list[str]) -> frozenset[str]:
+    """Снять быстрый отпечаток верхнеуровневых папок watch_dirs и Uninstall-ключей."""
+    items: set[str] = set()
+    for raw_dir in watch_dirs:
+        expanded = os.path.expandvars(str(raw_dir))
+        if not os.path.isdir(expanded):
+            continue
+        try:
+            with os.scandir(expanded) as it:
+                for entry in it:
+                    items.add(f"dir:{expanded.lower()}\\{entry.name.lower()}")
+        except OSError:
+            continue
+
+    uninstall_roots = (
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    )
+    for hive, subkey in uninstall_roots:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                idx = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    items.add(f"reg:{hive}:{name.lower()}")
+        except OSError:
+            continue
+    return frozenset(items)
+
+
+def get_foreground_app() -> RunningApp | None:
+    """Получить активное в данный момент окно и путь к его .exe."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        exe_path = _query_process_exe_path(int(pid.value))
+        if not exe_path or not os.path.isfile(exe_path):
+            return None
+        exe_name = os.path.basename(exe_path)
+        if exe_name.lower() in _SYSTEM_WINDOW_EXES:
+            return None
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = exe_name
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value.strip():
+                title = buf.value.strip()
+        return RunningApp(
+            pid=int(pid.value),
+            name=exe_name,
+            exe_path=exe_path,
+            window_title=title,
+        )
+    except Exception:
+        return None
+
+
+class GlobalHotkeyListener:
+    """Глобальная горячая клавиша Ctrl+Alt+B в отдельном потоке сообщений Windows."""
+
+    _WM_HOTKEY = 0x0312
+    _WM_QUIT = 0x0012
+    _MOD_ALT = 0x0001
+    _MOD_CONTROL = 0x0002
+    _MOD_NOREPEAT = 0x4000
+
+    def __init__(self, on_trigger: Callable[[], None], vk_code: int = ord("B")) -> None:
+        self._on_trigger = on_trigger
+        self._vk_code = int(vk_code)
+        self._thread: threading.Thread | None = None
+        self._tid: int | None = None
+        self._ready = threading.Event()
+        self.registered = False
+
+    def start(self) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return self.registered
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self.registered
+
+    def _run(self) -> None:
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        self._tid = int(k32.GetCurrentThreadId())
+        mods = self._MOD_CONTROL | self._MOD_ALT | self._MOD_NOREPEAT
+        self.registered = bool(u32.RegisterHotKey(None, 1, mods, self._vk_code))
+        self._ready.set()
+        if not self.registered:
+            return
+        msg = wintypes.MSG()
+        try:
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == self._WM_HOTKEY and msg.wParam == 1:
+                    try:
+                        self._on_trigger()
+                    except Exception:
+                        pass
+        finally:
+            try:
+                u32.UnregisterHotKey(None, 1)
+            except Exception:
+                pass
+            self.registered = False
+
+    def stop(self) -> None:
+        if self._tid is not None:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(self._tid, self._WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._tid = None
+        self.registered = False

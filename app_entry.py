@@ -22,28 +22,44 @@ import pystray
 
 from amnezia_registry import (
     DEFAULT_AMNEZIA_EXE,
+    apply_except_apps_list,
+    check_split_tunnel_health,
     list_backups,
     read_except_apps,
+    repair_split_tunnel_settings,
     restart_amnezia_ui,
     restore_except_apps_from_backup,
     update_except_apps,
 )
 from autostart import is_autostart_enabled, set_autostart
 from i18n import detect_system_language, normalize_lang, t
-from ping_tester import CurrentVpnProbe, PingServer
+from ping_tester import CurrentVpnProbe, PingServer, fetch_current_ip_info
 from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, normalize_theme
 from win_utils import (
+    BUILTIN_SCENARIO_KEYS,
+    BUILTIN_SCENARIOS,
+    DOWNLOADER_BYPASS_EXES,
+    STREAMING_BYPASS_EXES,
+    ActivityLog,
+    GlobalHotkeyListener,
+    NetworkDiagnostics,
     UpdateInfo,
     check_github_update,
+    download_update_exe,
     export_profile,
+    get_active_dns_servers,
     get_amnezia_status,
+    get_foreground_app,
     import_profile,
     is_fullscreen_app_active,
+    launch_self_update_script,
     list_running_apps,
+    snapshot_install_footprint,
 )
 from scanner import (
     Candidate,
     discover_amnezia_exe,
+    discover_apps_by_exe_names,
     discover_default_watch_dirs,
     find_candidates,
     find_matching_except_apps,
@@ -110,6 +126,7 @@ def get_data_dir() -> Path:
 DATA_DIR = get_data_dir()
 CONFIG_PATH = DATA_DIR / "config.json"
 STATE_PATH = DATA_DIR / "state.json"
+EVENTS_PATH = DATA_DIR / "events.json"
 LOG_PATH = DATA_DIR / "watcher.log"
 BACKUP_DIR = DATA_DIR / "backups"
 
@@ -166,6 +183,10 @@ def build_default_config() -> dict:
         "restart_on_auto_remove": False,
         "dnd_fullscreen": True,
         "check_updates": True,
+        "reactive_watch": True,
+        "notify_vpn_drop": True,
+        "global_hotkey_enabled": False,
+        "scenario_profiles": {},
         "max_depth": 4,
         "amnezia_exe": discover_amnezia_exe(),
         "watch_dirs": discover_default_watch_dirs(),
@@ -216,6 +237,154 @@ def build_theme_submenu(
             for key in SUPPORTED_THEMES
         ]
     )
+
+
+def build_scenarios_submenu(
+    get_names: Callable[[], list[str]],
+    on_apply: Callable[[str], None],
+) -> pystray.Menu:
+    """Собрать динамическое подменю сценариев с корректными сигнатурами для pystray."""
+
+    def _make_action(sc_name: str) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
+        def _action(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            on_apply(sc_name)
+
+        return _action
+
+    return pystray.Menu(
+        lambda: [pystray.MenuItem(name, _make_action(name)) for name in get_names()]
+    )
+
+
+def get_builtin_scenario_titles(lang: str) -> list[str]:
+    """Вернуть локализованные названия встроенных профилей сценариев."""
+    norm = normalize_lang(lang)
+    return [t(BUILTIN_SCENARIOS[k]["title_key"], norm) for k in BUILTIN_SCENARIO_KEYS]
+
+
+def find_builtin_scenario_key(name: str) -> str | None:
+    """Найти ключ встроенного сценария по ключу или локализованному названию."""
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    if cleaned in BUILTIN_SCENARIOS:
+        return cleaned
+    for key in BUILTIN_SCENARIO_KEYS:
+        title_key = BUILTIN_SCENARIOS[key]["title_key"]
+        for lang_code in ("ru", "en"):
+            if cleaned == t(title_key, lang_code):
+                return key
+    return None
+
+
+def _dedupe_lower_list(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        val = str(raw).strip().lower()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _is_path_protected_by_rules(
+    exe_path: str,
+    protected_exes: set[str],
+    protected_substrings: list[str],
+    protected_keywords: list[str],
+) -> bool:
+    norm = normalize_win_path(exe_path).lower()
+    base = os.path.basename(norm)
+    if base in protected_exes:
+        return True
+    if any(sub and sub in norm for sub in protected_substrings):
+        return True
+    if any(kw and kw in norm for kw in protected_keywords):
+        return True
+    return False
+
+
+def resolve_builtin_scenario(
+    scenario_key: str,
+    cfg: dict,
+    *,
+    extra_game_dirs: list[str] | None = None,
+    extra_app_search_dirs: list[str] | None = None,
+) -> tuple[list[dict], list[str], list[str], list[str]]:
+    """Рассчитать ExceptApps и VPN-правила для встроенного сценария на текущем ПК."""
+    if scenario_key not in BUILTIN_SCENARIOS:
+        raise KeyError(f"Неизвестный встроенный сценарий: {scenario_key}")
+
+    spec = BUILTIN_SCENARIOS[scenario_key]
+    if spec["vpn_exes"] is None:
+        new_exes = _dedupe_lower_list(
+            list(cfg.get("protected_exe_names", [])) + sorted(SYSTEM_PROTECTED_EXE_NAMES)
+        )
+        new_keywords = _dedupe_lower_list(list(cfg.get("protected_keywords", [])))
+        new_substrings = _dedupe_lower_list(
+            [str(s).replace("/", "\\") for s in cfg.get("protected_path_substrings", [])]
+            + sorted(SYSTEM_PROTECTED_SUBSTRINGS)
+        )
+    else:
+        new_exes = _dedupe_lower_list(list(spec["vpn_exes"]) + sorted(SYSTEM_PROTECTED_EXE_NAMES))
+        new_keywords = _dedupe_lower_list(list(spec["vpn_keywords"] or []))
+        new_substrings = _dedupe_lower_list(
+            list(spec["vpn_substrings"] or []) + sorted(SYSTEM_PROTECTED_SUBSTRINGS)
+        )
+
+    protected_set = set(new_exes)
+    noise_re = re.compile(cfg.get("noise_regex", DEFAULT_NOISE_REGEX))
+    bypass_mode = str(spec["bypass_mode"])
+    paths: set[str] = set()
+
+    if bypass_mode in ("games", "games_and_streaming", "all_watch_dirs"):
+        game_cands = scan_initial_games_and_launchers(
+            protected_names=protected_set,
+            protected_substrings=new_substrings,
+            noise_re=noise_re,
+            existing_except_apps=[],
+            extra_dirs=extra_game_dirs,
+            protected_keywords=new_keywords,
+        )
+        paths.update(c.path for c in game_cands)
+
+    if bypass_mode == "games_and_streaming":
+        for p in discover_apps_by_exe_names(
+            STREAMING_BYPASS_EXES,
+            search_dirs=extra_app_search_dirs,
+        ):
+            if not _is_path_protected_by_rules(p, protected_set, new_substrings, new_keywords):
+                paths.add(p)
+    elif bypass_mode == "all_watch_dirs":
+        watch = (
+            list(extra_app_search_dirs)
+            if extra_app_search_dirs is not None
+            else list(cfg.get("watch_dirs", []))
+        )
+        paths.update(
+            scan_executables(
+                watch_dirs=watch,
+                max_depth=int(cfg.get("max_depth", 4)),
+                protected_names=protected_set,
+                protected_substrings=new_substrings,
+                noise_re=noise_re,
+                protected_keywords=new_keywords,
+            )
+        )
+    elif bypass_mode == "downloaders_only":
+        for p in discover_apps_by_exe_names(
+            DOWNLOADER_BYPASS_EXES,
+            search_dirs=extra_app_search_dirs,
+        ):
+            if not _is_path_protected_by_rules(p, protected_set, new_substrings, new_keywords):
+                paths.add(p)
+
+    target_apps = [
+        {"appName": os.path.basename(p), "appPath": p, "packageName": ""}
+        for p in sorted(paths, key=str.lower)
+    ]
+    return target_apps, new_exes, new_keywords, new_substrings
 
 
 def save_config(cfg: dict) -> None:
@@ -309,6 +478,7 @@ def _cleanup_deleted_apps(
     ignored_exes: set[str],
     cfg: dict,
     logger: logging.Logger,
+    activity_log: ActivityLog | None = None,
 ) -> tuple[list[str], int]:
     """Удалить несуществующие файлы из state.json и списка ExceptApps AmneziaVPN."""
     replaced_lower = {
@@ -345,6 +515,11 @@ def _cleanup_deleted_apps(
                 total,
                 ", ".join(removed_paths),
             )
+            if activity_log is not None and removed_count > 0:
+                names = ", ".join(os.path.basename(p) for p in removed_paths[:5])
+                if len(removed_paths) > 5:
+                    names += f" (+{len(removed_paths) - 5})"
+                activity_log.record("cleanup", names, removed_count)
             return removed_paths, total
 
     return [], len(existing_apps)
@@ -359,6 +534,7 @@ def _handle_candidates(
     deferred_until: dict[str, float] | None = None,
     notify_on_apply: bool = False,
     parent: object | None = None,
+    activity_log: ActivityLog | None = None,
 ) -> None:
     lang = get_config_language(cfg)
     theme = get_config_theme(cfg)
@@ -390,6 +566,11 @@ def _handle_candidates(
                 removed,
                 total,
             )
+            if activity_log is not None and added > 0:
+                names = ", ".join(c.name for c in selected[:5])
+                if len(selected) > 5:
+                    names += f" (+{len(selected) - 5})"
+                activity_log.record("added", names, added)
             if notify_on_apply:
                 show_info(
                     t("app_title", lang),
@@ -775,6 +956,31 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         deferred_until: dict[str, float] = {}
         pending_candidates: list[Candidate] = []
         tray_holder: dict[str, pystray.Icon | None] = {"icon": None}
+        activity_log = ActivityLog(EVENTS_PATH)
+        hotkey_holder: dict[str, GlobalHotkeyListener | None] = {"listener": None}
+
+        def _get_scenario_names() -> list[str]:
+            cur_cfg = ensure_config(logger)
+            raw = cur_cfg.get("scenario_profiles", {})
+            if not isinstance(raw, dict):
+                return []
+            return sorted(str(k) for k in raw.keys() if str(k).strip())
+
+        def _get_scenario_counts() -> dict[str, int]:
+            cur_cfg = ensure_config(logger)
+            raw = cur_cfg.get("scenario_profiles", {})
+            if not isinstance(raw, dict):
+                return {}
+            counts: dict[str, int] = {}
+            for k, v in raw.items():
+                name_k = str(k).strip()
+                if not name_k:
+                    continue
+                if isinstance(v, list):
+                    counts[name_k] = len(v)
+                elif isinstance(v, dict) and isinstance(v.get("except_apps"), list):
+                    counts[name_k] = len(v["except_apps"])
+            return counts
 
         def _build_snapshot() -> dict[str, object]:
             cur_cfg = ensure_config(logger)
@@ -796,14 +1002,20 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 "ping_history": [p.to_dict() for p in ping_history],
                 "watch_dirs": list(cur_cfg.get("watch_dirs", [])),
                 "ignored_exes": sorted(ignored_exes, key=str.lower),
+                "scenario_names": _get_scenario_names(),
+                "scenario_counts": _get_scenario_counts(),
                 "poll_interval_seconds": int(cur_cfg.get("poll_interval_seconds", 3600)),
                 "auto_remove_deleted": bool(cur_cfg.get("auto_remove_deleted", True)),
                 "restart_on_auto_remove": bool(cur_cfg.get("restart_on_auto_remove", False)),
                 "dnd_fullscreen": bool(cur_cfg.get("dnd_fullscreen", True)),
                 "check_updates": bool(cur_cfg.get("check_updates", True)),
+                "reactive_watch": bool(cur_cfg.get("reactive_watch", True)),
+                "notify_vpn_drop": bool(cur_cfg.get("notify_vpn_drop", True)),
+                "global_hotkey_enabled": bool(cur_cfg.get("global_hotkey_enabled", False)),
                 "autostart_enabled": is_autostart_enabled(),
                 "pending_count": len(pending_candidates),
                 "amnezia_status": get_amnezia_status(),
+                "split_tunnel_health": check_split_tunnel_health(),
             }
 
         def _sync_language(new_lang: str, from_window: bool) -> None:
@@ -849,6 +1061,9 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             lang_val: str,
             dnd_fullscreen: bool = True,
             check_updates: bool = True,
+            reactive_watch: bool = True,
+            notify_vpn_drop: bool = True,
+            global_hotkey_enabled: bool = False,
         ) -> None:
             latest_cfg = ensure_config(logger)
             latest_cfg["poll_interval_seconds"] = max(60, int(poll_seconds))
@@ -858,18 +1073,24 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             latest_cfg["theme"] = current_theme[0]
             latest_cfg["dnd_fullscreen"] = bool(dnd_fullscreen)
             latest_cfg["check_updates"] = bool(check_updates)
+            latest_cfg["reactive_watch"] = bool(reactive_watch)
+            latest_cfg["notify_vpn_drop"] = bool(notify_vpn_drop)
+            latest_cfg["global_hotkey_enabled"] = bool(global_hotkey_enabled)
             save_config(latest_cfg)
             set_autostart(bool(autostart_val))
+            _sync_hotkey(bool(global_hotkey_enabled))
             current_lang[0] = latest_cfg["language"]
             if tray_holder["icon"] is not None:
                 tray_holder["icon"].update_menu()
             wake_event.set()
             logger.info(
-                "Настройки сохранены: interval=%d, auto_remove=%s, autostart=%s, dnd=%s",
+                "Настройки сохранены: interval=%d, auto_remove=%s, autostart=%s, dnd=%s, reactive=%s, hotkey=%s",
                 latest_cfg["poll_interval_seconds"],
                 auto_remove,
                 autostart_val,
                 dnd_fullscreen,
+                reactive_watch,
+                global_hotkey_enabled,
             )
 
         def _restart_amnezia_cb() -> tuple[bool, str]:
@@ -900,6 +1121,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 deferred_until=deferred_until,
                 notify_on_apply=True,
                 parent=window.root,
+                activity_log=activity_log,
             )
             window.refresh_stats()
             if tray_holder["icon"] is not None:
@@ -923,6 +1145,11 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 known_exes.update(norm_paths)
                 save_state(known_exes, ignored_exes)
                 logger.info("Вручную добавлено в обход ExceptApps: %d (всего %d)", added, total)
+                activity_log.record(
+                    "added",
+                    ", ".join(os.path.basename(p) for p in norm_paths[:5]),
+                    added,
+                )
             return added, total
 
         def _remove_bypass_paths_cb(paths: list[str], restart: bool) -> tuple[int, int]:
@@ -935,6 +1162,33 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
             )
             logger.info("Вручную удалено из обхода ExceptApps: %d (осталось %d)", removed, total)
+            if removed > 0:
+                activity_log.record(
+                    "removed",
+                    ", ".join(os.path.basename(p) for p in paths[:5]),
+                    removed,
+                )
+            return removed, total
+
+        def _clean_dead_bypass_cb() -> tuple[int, int]:
+            cur_except = read_except_apps()
+            dead = find_removed_except_apps(cur_except)
+            if not dead:
+                return 0, len(cur_except)
+            latest_cfg = ensure_config(logger)
+            _, removed, total = update_except_apps(
+                add_paths=[],
+                remove_paths=dead,
+                backup_dir=BACKUP_DIR,
+                restart_amnezia=bool(latest_cfg.get("restart_on_auto_remove", False)),
+                amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
+            )
+            if removed > 0:
+                activity_log.record(
+                    "cleanup",
+                    ", ".join(os.path.basename(p) for p in dead[:5]),
+                    removed,
+                )
             return removed, total
 
         def _move_bypass_to_vpn_cb(paths: list[str], restart: bool) -> tuple[int, int]:
@@ -960,6 +1214,11 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
             )
             logger.info("Перенесено из обхода в VPN: exe=%d, удалено из ExceptApps=%d", len(paths), removed)
+            activity_log.record(
+                "vpn_updated",
+                ", ".join(os.path.basename(p) for p in paths[:5]),
+                len(paths),
+            )
             return max(moved, len(paths)), removed
 
         def _save_watch_dirs_cb(dirs: list[str]) -> None:
@@ -988,6 +1247,190 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
         def _check_updates_cb() -> UpdateInfo | None:
             return check_github_update()
+
+        def _install_update_cb(
+            info: UpdateInfo, on_progress: Callable[[int, int], None]
+        ) -> tuple[bool, str]:
+            cur_l = current_lang[0]
+            if not getattr(sys, "frozen", False):
+                return False, t("update_source_mode_msg", cur_l)
+            try:
+                dl_url = info.download_url or info.release_url
+                staged = DATA_DIR / f"update_v{info.latest_version}.exe.new"
+                download_update_exe(dl_url, staged, on_progress=on_progress)
+                launch_self_update_script(staged, sys.executable, os.getpid())
+                activity_log.record("update", f"v{info.latest_version}", 1)
+                logger.info("Обновление v%s скачано, выполняется перезапуск.", info.latest_version)
+                ui_queue.put(_quit_all)
+                return True, t("update_restarting_msg", cur_l)
+            except Exception as exc:
+                logger.exception("Ошибка установки обновления")
+                return False, t("update_install_error_msg", cur_l, error=str(exc))
+
+        def _fix_split_tunnel_cb() -> bool:
+            latest_cfg = ensure_config(logger)
+            health = repair_split_tunnel_settings(
+                restart_amnezia=True,
+                amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
+            )
+            if health.ok:
+                activity_log.record("repaired", "appsSplitTunnelingEnabled=true, routeMode=2")
+                logger.info("Split-tunneling настройки в реестре восстановлены.")
+            return health.ok
+
+        def _collect_diagnostics_cb() -> NetworkDiagnostics:
+            loc, ip = fetch_current_ip_info()
+            dns = get_active_dns_servers()
+            st = get_amnezia_status()
+            health = check_split_tunnel_health()
+            return NetworkDiagnostics(
+                ip=ip,
+                location=loc,
+                dns_servers=dns,
+                amnezia_status=st,
+                split_tunnel_ok=health.ok,
+                split_tunnel_enabled=health.raw_enabled,
+                route_mode=health.route_mode,
+            )
+
+        def _apply_scenario_cb(name: str) -> str:
+            cur_l = current_lang[0]
+            latest_cfg = ensure_config(logger)
+            builtin_key = find_builtin_scenario_key(name)
+            display_name = name.strip()
+            if builtin_key is not None:
+                target_apps, new_exes, new_keywords, new_substrings = resolve_builtin_scenario(
+                    builtin_key, latest_cfg
+                )
+                latest_cfg["protected_exe_names"] = new_exes
+                latest_cfg["protected_keywords"] = new_keywords
+                latest_cfg["protected_path_substrings"] = new_substrings
+                save_config(latest_cfg)
+                display_name = t(BUILTIN_SCENARIOS[builtin_key]["title_key"], cur_l)
+            else:
+                profiles = latest_cfg.get("scenario_profiles", {})
+                raw = profiles.get(name) if isinstance(profiles, dict) else None
+                if isinstance(raw, list):
+                    target_apps = raw
+                elif isinstance(raw, dict) and isinstance(raw.get("except_apps"), list):
+                    target_apps = raw["except_apps"]
+                    if isinstance(raw.get("protected_exe_names"), list):
+                        latest_cfg["protected_exe_names"] = sorted(
+                            {str(e).strip().lower() for e in raw["protected_exe_names"] if str(e).strip()}
+                            | SYSTEM_PROTECTED_EXE_NAMES
+                        )
+                    if isinstance(raw.get("protected_keywords"), list):
+                        latest_cfg["protected_keywords"] = sorted(
+                            {str(k).strip().lower() for k in raw["protected_keywords"] if str(k).strip()}
+                        )
+                    if isinstance(raw.get("protected_path_substrings"), list):
+                        latest_cfg["protected_path_substrings"] = sorted(
+                            {
+                                str(s).strip().lower()
+                                for s in raw["protected_path_substrings"]
+                                if str(s).strip()
+                            }
+                            | SYSTEM_PROTECTED_SUBSTRINGS
+                        )
+                    save_config(latest_cfg)
+                else:
+                    return ""
+            cnt = apply_except_apps_list(
+                target_apps,
+                backup_dir=BACKUP_DIR,
+                restart_amnezia=True,
+                amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
+            )
+            for item in target_apps:
+                raw_p = str(item.get("appPath", "")).strip()
+                if raw_p:
+                    known_exes.add(normalize_win_path(raw_p))
+            save_state(known_exes, ignored_exes)
+            vpn_exes_cnt = len(
+                {
+                    str(e).lower()
+                    for e in latest_cfg.get("protected_exe_names", [])
+                    if str(e).lower() not in SYSTEM_PROTECTED_EXE_NAMES
+                }
+            )
+            vpn_kws_cnt = len(
+                {str(k).lower() for k in latest_cfg.get("protected_keywords", []) if str(k).strip()}
+            )
+            vpn_cnt = vpn_exes_cnt + vpn_kws_cnt
+            activity_log.record("profile_switched", f"{display_name} ({cnt})", cnt)
+            logger.info("Применён профиль '%s' (обход: %d, VPN: %d)", display_name, cnt, vpn_cnt)
+            return t(
+                "scenario_applied_msg",
+                cur_l,
+                name=display_name,
+                count=cnt,
+                vpn_count=vpn_cnt,
+            )
+
+        def _save_scenario_cb(name: str) -> str:
+            cur_l = current_lang[0]
+            if find_builtin_scenario_key(name) is not None:
+                return t("scenario_reserved_name_msg", cur_l)
+            latest_cfg = ensure_config(logger)
+            profiles = latest_cfg.get("scenario_profiles", {})
+            if not isinstance(profiles, dict):
+                profiles = {}
+            cur_apps = read_except_apps()
+            profiles[name] = {
+                "except_apps": cur_apps,
+                "protected_exe_names": list(latest_cfg.get("protected_exe_names", [])),
+                "protected_keywords": list(latest_cfg.get("protected_keywords", [])),
+                "protected_path_substrings": list(latest_cfg.get("protected_path_substrings", [])),
+            }
+            latest_cfg["scenario_profiles"] = profiles
+            save_config(latest_cfg)
+            if tray_holder["icon"] is not None:
+                tray_holder["icon"].update_menu()
+            logger.info("Сохранён сценарий '%s' (%d записей)", name, len(cur_apps))
+            return t("scenario_saved_msg", cur_l, name=name, count=len(cur_apps))
+
+        def _delete_scenario_cb(name: str) -> str:
+            cur_l = current_lang[0]
+            if find_builtin_scenario_key(name) is not None:
+                return ""
+            latest_cfg = ensure_config(logger)
+            profiles = latest_cfg.get("scenario_profiles", {})
+            if isinstance(profiles, dict) and name in profiles:
+                profiles.pop(name, None)
+                latest_cfg["scenario_profiles"] = profiles
+                save_config(latest_cfg)
+                if tray_holder["icon"] is not None:
+                    tray_holder["icon"].update_menu()
+                logger.info("Удалён сценарий '%s'", name)
+            return t("scenario_deleted_msg", cur_l, name=name)
+
+        def _hotkey_add_cb() -> None:
+            cur_l = current_lang[0]
+            app = get_foreground_app()
+            if app is None:
+                show_info(t("hotkey_added_title", cur_l), t("hotkey_no_app_msg", cur_l), parent=window.root)
+                return
+            ok = messagebox.askyesno(
+                t("hotkey_added_title", cur_l),
+                t("hotkey_confirm_add_msg", cur_l, name=app.name, title=app.window_title, path=app.exe_path),
+                parent=window.root,
+            )
+            if ok:
+                _add_bypass_paths_cb([app.exe_path], True)
+                window.refresh_stats()
+
+        def _sync_hotkey(enabled: bool) -> None:
+            cur_listener = hotkey_holder["listener"]
+            if enabled:
+                if cur_listener is None or not cur_listener.registered:
+                    listener = GlobalHotkeyListener(lambda: ui_queue.put(_hotkey_add_cb))
+                    if listener.start():
+                        hotkey_holder["listener"] = listener
+                        logger.info("Глобальная горячая клавиша Ctrl+Alt+B зарегистрирована.")
+            elif cur_listener is not None:
+                cur_listener.stop()
+                hotkey_holder["listener"] = None
+                logger.info("Глобальная горячая клавиша Ctrl+Alt+B отключена.")
 
         def _restore_backup_cb() -> str | None:
             cur_l = current_lang[0]
@@ -1019,6 +1462,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                     amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
                 )
                 msg = t("backup_restored_msg", cur_l, count=count)
+                activity_log.record("backup_restored", f"{os.path.basename(fp)} ({count})", count)
                 logger.info("Список ExceptApps восстановлен из %s (%d записей)", fp, count)
                 return msg
             except Exception as exc:
@@ -1081,22 +1525,14 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                         parent=window.root,
                     )
                     if replace:
-                        tmp_restore = DATA_DIR / "profile_restore.tmp.json"
-                        tmp_restore.write_text(
-                            json.dumps(imported_except, ensure_ascii=False, indent=2),
-                            encoding="utf-8",
+                        apply_except_apps_list(
+                            imported_except,
+                            backup_dir=BACKUP_DIR,
+                            restart_amnezia=True,
+                            amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
                         )
-                        try:
-                            restore_except_apps_from_backup(
-                                tmp_restore,
-                                backup_dir=BACKUP_DIR,
-                                restart_amnezia=True,
-                                amnezia_exe=latest_cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
-                            )
-                        finally:
-                            tmp_restore.unlink(missing_ok=True)
+                        activity_log.record("backup_restored", os.path.basename(fp), len(imported_except))
 
-                set_autostart(is_autostart_enabled())
                 if tray_holder["icon"] is not None:
                     tray_holder["icon"].update_menu()
                 msg = t("profile_imported_msg", current_lang[0])
@@ -1148,11 +1584,20 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             on_add_bypass_paths=_add_bypass_paths_cb,
             on_remove_bypass_paths=_remove_bypass_paths_cb,
             on_move_bypass_to_vpn=_move_bypass_to_vpn_cb,
+            on_clean_dead_bypass=_clean_dead_bypass_cb,
             on_save_watch_dirs=_save_watch_dirs_cb,
             on_reset_watch_dirs=_reset_watch_dirs_cb,
             on_remove_ignored=_remove_ignored_cb,
             on_clear_ignored=_clear_ignored_cb,
             on_check_updates=_check_updates_cb,
+            on_install_update=_install_update_cb,
+            on_fix_split_tunnel=_fix_split_tunnel_cb,
+            on_collect_diagnostics=_collect_diagnostics_cb,
+            on_apply_scenario=_apply_scenario_cb,
+            on_save_scenario=_save_scenario_cb,
+            on_delete_scenario=_delete_scenario_cb,
+            on_get_activity_events=activity_log.list_events,
+            on_clear_activity_events=activity_log.clear,
             on_restore_backup=_restore_backup_cb,
             on_export_profile=_export_profile_cb,
             on_import_profile=_import_profile_cb,
@@ -1195,7 +1640,13 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                     existing_apps = read_except_apps()
                     candidates = find_candidates(current, known_exes, ignored_exes, existing_apps)
                     removed_paths, _ = _cleanup_deleted_apps(
-                        existing_apps, candidates, known_exes, ignored_exes, cur_cfg, logger
+                        existing_apps,
+                        candidates,
+                        known_exes,
+                        ignored_exes,
+                        cur_cfg,
+                        logger,
+                        activity_log=activity_log,
                     )
                     if removed_paths:
                         ui_queue.put(window.refresh_stats)
@@ -1242,6 +1693,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                                     deferred_until=None if is_manual else deferred_until,
                                     notify_on_apply=is_manual,
                                     parent=window.root,
+                                    activity_log=activity_log,
                                 )
                                 window.refresh_stats()
                             finally:
@@ -1281,30 +1733,77 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         def _worker_loop() -> None:
             poll_interval = max(5, int(cfg.get("poll_interval_seconds", 3600)))
             logger.info("Запущен фоновый мониторинг (интервал %d сек.)", poll_interval)
-            first_pass = True
-            while not stop_event.is_set():
-                if not first_pass:
-                    with flag_lock:
-                        has_pending = bool(pending_candidates)
-                        is_manual = manual_scan_flag["requested"]
-                        is_initial_games = manual_scan_flag["initial_games"]
-                        manual_scan_flag["requested"] = False
-                        manual_scan_flag["initial_games"] = False
-                    if has_pending and not is_manual and not is_initial_games and not is_fullscreen_app_active():
-                        ui_queue.put(_review_pending_cb)
-                    else:
-                        _perform_cycle(is_manual=is_manual, is_initial_games=is_initial_games)
-                else:
-                    first_pass = False
-                    # При первом проходе сразу чистим удалённые, не дожидаясь часа
-                    _perform_cycle(is_manual=False, is_initial_games=False)
+            _perform_cycle(is_manual=False, is_initial_games=False)
+            last_full_scan = time.monotonic()
+            last_status = get_amnezia_status()
+            last_footprint = snapshot_install_footprint(cfg.get("watch_dirs", []))
 
+            while not stop_event.is_set():
                 cur_cfg = ensure_config(logger)
+                poll_interval = max(5, int(cur_cfg.get("poll_interval_seconds", 3600)))
+                reactive = bool(cur_cfg.get("reactive_watch", True))
+                vpn_drop_watch = bool(cur_cfg.get("notify_vpn_drop", True))
                 with flag_lock:
                     has_pending = bool(pending_candidates)
-                poll_interval = 30 if has_pending else max(5, int(cur_cfg.get("poll_interval_seconds", 3600)))
-                wake_event.wait(timeout=poll_interval)
+
+                tick_wait = 15 if (reactive or vpn_drop_watch or has_pending) else poll_interval
+                wake_event.wait(timeout=min(tick_wait, poll_interval))
                 wake_event.clear()
+                if stop_event.is_set():
+                    break
+
+                with flag_lock:
+                    is_manual = manual_scan_flag["requested"]
+                    is_initial_games = manual_scan_flag["initial_games"]
+                    manual_scan_flag["requested"] = False
+                    manual_scan_flag["initial_games"] = False
+                    has_pending = bool(pending_candidates)
+
+                if is_manual or is_initial_games:
+                    _perform_cycle(is_manual=is_manual, is_initial_games=is_initial_games)
+                    last_full_scan = time.monotonic()
+                    last_footprint = snapshot_install_footprint(cur_cfg.get("watch_dirs", []))
+                    continue
+
+                if vpn_drop_watch:
+                    cur_status = get_amnezia_status()
+                    if last_status.tunnel_active and not cur_status.tunnel_active:
+                        tunnel_lbl = last_status.tunnel_name or "VPN"
+                        activity_log.record("vpn_drop", tunnel_lbl)
+                        logger.warning("Зафиксирован обрыв активного VPN-туннеля: %s", tunnel_lbl)
+                        ui_queue.put(window.refresh_stats)
+                        if tray_holder["icon"] is not None:
+                            try:
+                                cur_l = current_lang[0]
+                                tray_holder["icon"].notify(
+                                    t("vpn_drop_notify_msg", cur_l, tunnel=tunnel_lbl),
+                                    t("vpn_drop_notify_title", cur_l),
+                                )
+                            except Exception:
+                                pass
+                    last_status = cur_status
+
+                if has_pending and not is_fullscreen_app_active():
+                    ui_queue.put(_review_pending_cb)
+                    continue
+
+                now_mono = time.monotonic()
+                if reactive:
+                    cur_fp = snapshot_install_footprint(cur_cfg.get("watch_dirs", []))
+                    if cur_fp - last_footprint:
+                        logger.info("Реактивный детектор: обнаружена новая установка/папка.")
+                        stop_event.wait(timeout=15)
+                        if stop_event.is_set():
+                            break
+                        last_footprint = snapshot_install_footprint(cur_cfg.get("watch_dirs", []))
+                        _perform_cycle(is_manual=False, is_initial_games=False)
+                        last_full_scan = time.monotonic()
+                        continue
+
+                if now_mono - last_full_scan >= poll_interval:
+                    _perform_cycle(is_manual=False, is_initial_games=False)
+                    last_full_scan = time.monotonic()
+                    last_footprint = snapshot_install_footprint(cur_cfg.get("watch_dirs", []))
 
         def _on_open_tab(tab_idx: int) -> None:
             ui_queue.put(lambda: window.show(tab_idx))
@@ -1346,6 +1845,26 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         )
 
         theme_submenu = build_theme_submenu(lambda: current_theme[0], _set_theme)
+
+        def _get_tray_scenario_names() -> list[str]:
+            return [*get_builtin_scenario_titles(current_lang[0]), *_get_scenario_names()]
+
+        def _on_tray_scenario_apply(sc_name: str) -> None:
+            def _bg() -> None:
+                try:
+                    msg = _apply_scenario_cb(sc_name)
+                    ui_queue.put(window.reload_snapshot)
+                    if msg and tray_holder["icon"] is not None:
+                        try:
+                            tray_holder["icon"].notify(msg, t("app_title", current_lang[0]))
+                        except Exception:
+                            pass
+                except Exception:
+                    logger.exception("Ошибка применения профиля '%s' из трея", sc_name)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        scenarios_submenu = build_scenarios_submenu(_get_tray_scenario_names, _on_tray_scenario_apply)
 
         menu = pystray.Menu(
             pystray.MenuItem(
@@ -1397,6 +1916,10 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 lambda _i: t("tray_theme", current_lang[0]),
                 theme_submenu,
             ),
+            pystray.MenuItem(
+                lambda _i: t("tray_scenarios", current_lang[0]),
+                scenarios_submenu,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 lambda _i: t("tray_exit", current_lang[0]),
@@ -1415,6 +1938,9 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
         worker = threading.Thread(target=_worker_loop, daemon=True)
         worker.start()
+
+        if cfg.get("global_hotkey_enabled", False):
+            _sync_hotkey(True)
 
         if cfg.get("check_updates", True):
             def _startup_update_check() -> None:
@@ -1444,6 +1970,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
         finally:
             stop_event.set()
             wake_event.set()
+            _sync_hotkey(False)
             try:
                 tray_icon.stop()
             except Exception:

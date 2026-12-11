@@ -436,7 +436,7 @@ def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AmneziaExclusionWatcher/1.5"},
+                headers={"User-Agent": "AmneziaExclusionWatcher/1.6"},
             )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -493,3 +493,29 @@ def probe_current_vpn(count: int = 4) -> CurrentVpnProbe:
         targets=ordered_targets,
         jitter_ms=overall_jitter,
     )
+
+
+def single_ping_probe(
+    host: str,
+    port: int | None = None,
+    timeout_s: float = 1.5,
+) -> tuple[float | None, str]:
+    """Выполнить одиночный быстрый замер пинга (для живого графика в реальном времени)."""
+    timeout_ms = max(200, int(timeout_s * 1000))
+    if port is not None and port in TCP_FIRST_PORTS:
+        avg_ms, _, _, _, _ = tcp_ping_detailed(host, port, count=1, timeout_s=timeout_s)
+        if avg_ms is not None:
+            return avg_ms, "TCP"
+        icmp_avg, _, _, _, _ = icmp_ping_detailed(host, count=1, timeout_ms=timeout_ms)
+        if icmp_avg is not None:
+            return icmp_avg, "ICMP"
+        return None, "TCP"
+
+    icmp_avg, _, _, _, _ = icmp_ping_detailed(host, count=1, timeout_ms=timeout_ms)
+    if icmp_avg is not None:
+        return icmp_avg, "ICMP"
+    if port is not None:
+        tcp_avg, _, _, _, _ = tcp_ping_detailed(host, port, count=1, timeout_s=timeout_s)
+        if tcp_avg is not None:
+            return tcp_avg, "TCP"
+    return None, "ICMP"

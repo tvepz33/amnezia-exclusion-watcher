@@ -18,13 +18,24 @@ import amnezia_registry
 import autostart
 import i18n
 from amnezia_registry import (
+    SplitTunnelHealth,
+    apply_except_apps_list,
+    check_split_tunnel_health,
     decode_except_apps,
     encode_except_apps,
     list_backups,
     read_except_apps,
+    repair_split_tunnel_settings,
     restore_except_apps_from_backup,
 )
-from app_entry import build_theme_submenu
+from app_entry import (
+    DEFAULT_NOISE_REGEX,
+    build_scenarios_submenu,
+    build_theme_submenu,
+    find_builtin_scenario_key,
+    get_builtin_scenario_titles,
+    resolve_builtin_scenario,
+)
 from ping_tester import (
     GAMING_PRESET_SERVERS,
     CurrentVpnProbe,
@@ -35,29 +46,41 @@ from ping_tester import (
     parse_conf_file,
     parse_conf_files_in_dir,
     parse_server_input,
+    single_ping_probe,
     tcp_ping,
     tcp_ping_detailed,
 )
 from win_utils import (
+    ActivityLog,
     AmneziaStatus,
     UpdateInfo,
     check_github_update,
+    download_update_exe,
     export_profile,
+    extract_exe_paths_from_drop,
+    get_active_dns_servers,
     get_amnezia_status,
+    get_foreground_app,
     import_profile,
     is_fullscreen_app_active,
     is_version_newer,
     list_running_apps,
     parse_semver,
+    snapshot_install_footprint,
 )
 from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, get_theme, normalize_theme
 from ui import MainAppWindow
 from scanner import (
+    Candidate,
+    discover_apps_by_exe_names,
     discover_default_watch_dirs,
+    discover_extra_game_dirs,
+    discover_gog_install_dirs,
     discover_steam_libraries,
     find_candidates,
     find_matching_except_apps,
     find_removed_except_apps,
+    group_candidates_by_app,
     parse_protected_input,
     parse_steam_libraryfolders_vdf,
     prune_missing_paths,
@@ -708,6 +731,195 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertIsNotNone(icmp_jit)
         self.assertEqual(icmp_loss, 0)
 
+    def test_self_updater_download_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "update.exe"
+
+            def _make_resp(data: bytes) -> mock.MagicMock:
+                resp = mock.MagicMock()
+                resp.headers = {"Content-Length": str(len(data))}
+                idx = [0]
+
+                def _read(sz: int) -> bytes:
+                    chunk = data[idx[0] : idx[0] + sz]
+                    idx[0] += len(chunk)
+                    return chunk
+
+                resp.read.side_effect = _read
+                resp.__enter__.return_value = resp
+                return resp
+
+            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(b"MZsmall")):
+                with self.assertRaises(ValueError):
+                    download_update_exe("https://example.com/a.exe", dst)
+
+            bad_magic = b"NO" + (b"\x00" * 1_100_000)
+            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(bad_magic)):
+                with self.assertRaises(ValueError):
+                    download_update_exe("https://example.com/b.exe", dst)
+
+            good_pe = b"MZ" + (b"\x90" * 1_100_000)
+            progress_hits: list[tuple[int, int]] = []
+            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(good_pe)):
+                out = download_update_exe(
+                    "https://example.com/c.exe",
+                    dst,
+                    on_progress=lambda d, tot: progress_hits.append((d, tot)),
+                )
+            self.assertEqual(out, dst)
+            self.assertTrue(progress_hits)
+            self.assertEqual(progress_hits[-1][0], len(good_pe))
+
+    def test_split_tunnel_health_repair_and_scenarios(self) -> None:
+        store: dict[str, object] = {
+            "appsSplitTunnelingEnabled": "false",
+            "appsRouteMode": 1,
+        }
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _query(key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            return store[name], winreg.REG_SZ
+
+        def _set(key, name, reserved, typ, val):
+            store[name] = val
+
+        with (
+            mock.patch("amnezia_registry.winreg.OpenKey", return_value=_FakeKey()),
+            mock.patch("amnezia_registry.winreg.CreateKeyEx", return_value=_FakeKey()),
+            mock.patch("amnezia_registry.winreg.QueryValueEx", side_effect=_query),
+            mock.patch("amnezia_registry.winreg.SetValueEx", side_effect=_set),
+            mock.patch("amnezia_registry._stop_amnezia_ui", return_value=False),
+        ):
+            broken = check_split_tunnel_health()
+            self.assertFalse(broken.ok)
+            fixed = repair_split_tunnel_settings(restart_amnezia=False)
+            self.assertTrue(fixed.ok)
+            self.assertTrue(fixed.enabled)
+            self.assertEqual(fixed.route_mode, 2)
+
+        written: list[list[dict]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            with (
+                mock.patch("amnezia_registry.read_except_apps", return_value=[]),
+                mock.patch("amnezia_registry._stop_amnezia_ui", return_value=False),
+                mock.patch(
+                    "amnezia_registry._write_except_apps_to_registry",
+                    side_effect=lambda apps: written.append(apps),
+                ),
+            ):
+                cnt = apply_except_apps_list([], backup_dir=bdir, restart_amnezia=False)
+            self.assertEqual(cnt, 0)
+            self.assertEqual(written, [[]])
+
+        picked: list[str] = []
+        sc_menu = build_scenarios_submenu(lambda: ["Minimal", "Gaming"], lambda n: picked.append(n))
+        sc_items = list(sc_menu.items)
+        self.assertEqual(len(sc_items), 2)
+        for it in sc_items:
+            it(None)  # type: ignore[arg-type]
+        self.assertEqual(picked, ["Minimal", "Gaming"])
+
+    def test_candidate_grouping_by_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "steamapps" / "common"
+            g1 = base / "AwesomeGame"
+            (g1 / "Binaries").mkdir(parents=True)
+            main_exe = g1 / "Binaries" / "AwesomeGame.exe"
+            helper_exe = g1 / "CrashReporter.exe"
+            main_exe.write_bytes(b"\x00" * 50_000)
+            helper_exe.write_bytes(b"\x00" * 1_000)
+
+            g2 = base / "AnotherGame"
+            g2.mkdir(parents=True)
+            other_exe = g2 / "AnotherGame.exe"
+            other_exe.write_bytes(b"\x00" * 10_000)
+
+            cands = [
+                Candidate(str(helper_exe), "CrashReporter.exe", "new"),
+                Candidate(str(main_exe), "AwesomeGame.exe", "new"),
+                Candidate(str(other_exe), "AnotherGame.exe", "new"),
+            ]
+            groups = group_candidates_by_app(cands)
+            self.assertEqual(len(groups), 2)
+            awesome_grp = [g for g in groups if g.group_name == "AwesomeGame"][0]
+            self.assertEqual(len(awesome_grp.candidates), 2)
+            self.assertEqual(awesome_grp.primary_path.lower(), str(main_exe).lower())
+
+    def test_dnd_extract_exe_paths_and_footprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe_a = root / "gameA.exe"
+            exe_b = root / "gameB.exe"
+            lnk_b = root / "gameB.lnk"
+            txt = root / "readme.txt"
+            for f in (exe_a, exe_b, lnk_b, txt):
+                f.write_bytes(b"")
+
+            with mock.patch("win_utils.resolve_shortcut_lnk", return_value=str(exe_b)):
+                extracted = extract_exe_paths_from_drop([str(exe_a), str(lnk_b), str(txt), str(exe_a)])
+            self.assertEqual([os.path.basename(p).lower() for p in extracted], ["gamea.exe", "gameb.exe"])
+
+            fp1 = snapshot_install_footprint([str(root)])
+            (root / "NewAppDir").mkdir()
+            fp2 = snapshot_install_footprint([str(root)])
+            diff = fp2 - fp1
+            self.assertTrue(any("newappdir" in item for item in diff))
+
+    def test_extended_game_platforms_smoke(self) -> None:
+        gog_dirs = discover_gog_install_dirs()
+        self.assertIsInstance(gog_dirs, list)
+        extra_dirs = discover_extra_game_dirs()
+        self.assertIsInstance(extra_dirs, list)
+
+    def test_single_ping_probe_and_activity_log(self) -> None:
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        port = srv_sock.getsockname()[1]
+
+        def _accept_once() -> None:
+            try:
+                conn, _ = srv_sock.accept()
+                conn.close()
+            except OSError:
+                pass
+
+        th = threading.Thread(target=_accept_once, daemon=True)
+        th.start()
+        try:
+            rtt, method = single_ping_probe("127.0.0.1", port, timeout_s=1.5)
+            self.assertIsNotNone(rtt)
+            self.assertIn(method, ("ICMP", "TCP"))
+        finally:
+            srv_sock.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.json"
+            log = ActivityLog(log_path, max_events=5)
+            for i in range(7):
+                log.record("added", f"game{i}.exe", 1)
+            events = log.list_events()
+            self.assertEqual(len(events), 5)
+            self.assertEqual(events[0].summary, "game6.exe")
+
+            reloaded = ActivityLog(log_path, max_events=5)
+            self.assertEqual(len(reloaded.list_events()), 5)
+            reloaded.clear()
+            self.assertEqual(reloaded.list_events(), [])
+
+        self.assertIsInstance(get_active_dns_servers(), list)
+        fg = get_foreground_app()
+        self.assertTrue(fg is None or fg.exe_path.lower().endswith(".exe"))
+
     def test_main_window_instantiation_and_tab_switching(self) -> None:
         lang_changes: list[str] = []
         theme_changes: list[str] = []
@@ -733,14 +945,20 @@ class TestAmneziaWatcher(unittest.TestCase):
             ],
             "watch_dirs": [r"C:\Games"],
             "ignored_exes": [r"C:\Games\ignored.exe"],
+            "scenario_names": ["MyCustom"],
+            "scenario_counts": {"MyCustom": 3},
             "poll_interval_seconds": 3600,
             "auto_remove_deleted": True,
             "restart_on_auto_remove": False,
             "dnd_fullscreen": True,
             "check_updates": True,
+            "reactive_watch": True,
+            "notify_vpn_drop": True,
+            "global_hotkey_enabled": False,
             "autostart_enabled": True,
             "pending_count": 2,
             "amnezia_status": AmneziaStatus(True, True, True, "AmneziaWG"),
+            "split_tunnel_health": SplitTunnelHealth(False, "false", 1, False),
         }
         win = MainAppWindow(
             get_snapshot=lambda: snapshot,
@@ -762,8 +980,12 @@ class TestAmneziaWatcher(unittest.TestCase):
                 win.select_tab(idx)
                 self.assertEqual(win.active_tab_index, idx)
 
+            for pmode in ("cur", "srv", "live"):
+                win._on_ping_mode_changed(pmode)
+                self.assertEqual(win._ping_sub_mode, pmode)
+
             win.set_update_info(
-                UpdateInfo("1.5.0", "1.6.0", True, "https://example.com/rel", "https://example.com/dl.exe", "")
+                UpdateInfo("1.6.0", "1.7.0", True, "https://example.com/rel", "https://example.com/dl.exe", "")
             )
 
             for theme_key in ("amnezia", "fluent", "cyber"):
@@ -781,9 +1003,135 @@ class TestAmneziaWatcher(unittest.TestCase):
             self.assertEqual(win.lang, "ru")
             self.assertEqual(win.get_tab_title(0), "Главная")
 
+            # Встроенные профили сценариев в UI
+            self.assertEqual(win._selected_builtin_key, "gaming")
+            self.assertEqual(win._scenario_delete_btn.cget("state"), "disabled")
+            self.assertTrue(len(str(win._scenario_desc_lbl.cget("text"))) > 10)
+
+            win._scenario_var.set("MyCustom")
+            win._on_scenario_selected("MyCustom")
+            self.assertIsNone(win._selected_builtin_key)
+            self.assertEqual(win._scenario_delete_btn.cget("state"), "normal")
+            self.assertIn("3", str(win._scenario_desc_lbl.cget("text")))
+
+            work_ru = i18n.t("scenario_builtin_work", "ru")
+            win._scenario_var.set(work_ru)
+            win._on_scenario_selected(work_ru)
+            self.assertEqual(win._selected_builtin_key, "work")
+            self.assertEqual(win._scenario_delete_btn.cget("state"), "disabled")
+
+            win.set_language("en", notify_callback=False)
+            self.assertEqual(win._selected_builtin_key, "work")
+            self.assertEqual(win._scenario_var.get(), i18n.t("scenario_builtin_work", "en"))
+
             win.refresh_stats()
+            win.reload_snapshot()
+            self.assertIn("AmneziaWG", str(win._amnezia_status_lbl.cget("text")))
+            self.assertTrue(bool(str(win._amnezia_restart_btn.cget("text")).strip()))
         finally:
             win.destroy()
+
+    def test_discover_apps_by_exe_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            obs_dir = root / "obs-studio" / "bin" / "64bit"
+            obs_dir.mkdir(parents=True)
+            (obs_dir / "obs64.exe").write_bytes(b"MZ")
+            medal_dir = root / "Medal"
+            medal_dir.mkdir(parents=True)
+            (medal_dir / "Medal.exe").write_bytes(b"MZ")
+            qbit_dir = root / "qBittorrent"
+            qbit_dir.mkdir(parents=True)
+            (qbit_dir / "qbittorrent.exe").write_bytes(b"MZ")
+            (qbit_dir / "unrelated.exe").write_bytes(b"MZ")
+
+            found = discover_apps_by_exe_names({"obs64.exe", "medal.exe"}, search_dirs=[str(root)])
+            basenames = [os.path.basename(p).lower() for p in found]
+            self.assertEqual(basenames, ["medal.exe", "obs64.exe"])
+
+    def test_builtin_scenarios_resolution(self) -> None:
+        self.assertEqual(len(get_builtin_scenario_titles("ru")), 5)
+        self.assertEqual(len(get_builtin_scenario_titles("en")), 5)
+        self.assertEqual(find_builtin_scenario_key("gaming"), "gaming")
+        self.assertEqual(find_builtin_scenario_key(i18n.t("scenario_builtin_work", "ru")), "work")
+        self.assertEqual(find_builtin_scenario_key(i18n.t("scenario_builtin_streaming", "en")), "streaming")
+        self.assertIsNone(find_builtin_scenario_key("MyCustomProfile"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_dir = root / "Games"
+            apps_dir = root / "Apps"
+            (games_dir / "CoolGame").mkdir(parents=True)
+            (games_dir / "CoolGame" / "MyGame.exe").write_bytes(b"MZ")
+            (games_dir / "CoolGame" / "chrome.exe").write_bytes(b"MZ")
+            (games_dir / "CoolGame" / "Discord.exe").write_bytes(b"MZ")
+
+            (apps_dir / "OBS").mkdir(parents=True)
+            (apps_dir / "OBS" / "obs64.exe").write_bytes(b"MZ")
+            (apps_dir / "qBittorrent").mkdir(parents=True)
+            (apps_dir / "qBittorrent" / "qbittorrent.exe").write_bytes(b"MZ")
+            (apps_dir / "NotepadPlus").mkdir(parents=True)
+            (apps_dir / "NotepadPlus" / "NotepadPlus.exe").write_bytes(b"MZ")
+            (apps_dir / "Telegram Desktop").mkdir(parents=True)
+            (apps_dir / "Telegram Desktop" / "Telegram.exe").write_bytes(b"MZ")
+            (apps_dir / "Google" / "Chrome" / "Application").mkdir(parents=True)
+            (apps_dir / "Google" / "Chrome" / "Application" / "chrome.exe").write_bytes(b"MZ")
+
+            base_cfg = {
+                "noise_regex": DEFAULT_NOISE_REGEX,
+                "max_depth": 4,
+                "protected_exe_names": ["customvpn.exe", "amneziavpn.exe"],
+                "protected_keywords": ["mycustomkw"],
+                "protected_path_substrings": ["\\amneziavpn\\"],
+            }
+
+            with mock.patch("app_entry.SYSTEM_PROTECTED_SUBSTRINGS", {"\\amneziavpn\\", "\\windows\\"}):
+                g_apps, g_exes, g_kws, _ = resolve_builtin_scenario(
+                    "gaming", base_cfg, extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[str(apps_dir)]
+                )
+                g_names = {a["appName"].lower() for a in g_apps}
+                self.assertIn("mygame.exe", g_names)
+                self.assertNotIn("chrome.exe", g_names)
+                self.assertNotIn("discord.exe", g_names)
+                self.assertTrue({"chrome.exe", "discord.exe", "telegram.exe", "spotify.exe"}.issubset(set(g_exes)))
+                self.assertIn("spotify", g_kws)
+
+                s_apps, _, _, _ = resolve_builtin_scenario(
+                    "streaming", base_cfg, extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[str(apps_dir)]
+                )
+                s_names = {a["appName"].lower() for a in s_apps}
+                self.assertIn("mygame.exe", s_names)
+                self.assertIn("obs64.exe", s_names)
+                self.assertNotIn("chrome.exe", s_names)
+                self.assertNotIn("telegram.exe", s_names)
+
+                c_apps, c_exes, _, _ = resolve_builtin_scenario(
+                    "classic", base_cfg, extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[str(apps_dir)]
+                )
+                c_names = {a["appName"].lower() for a in c_apps}
+                self.assertTrue({"mygame.exe", "obs64.exe", "qbittorrent.exe", "notepadplus.exe"}.issubset(c_names))
+                self.assertNotIn("chrome.exe", c_names)
+                self.assertNotIn("telegram.exe", c_names)
+                self.assertNotIn("discord.exe", c_names)
+                self.assertEqual(
+                    set(c_exes),
+                    {"chrome.exe", "telegram.exe", "discord.exe", "amneziavpn.exe", "amneziavpn-service.exe"},
+                )
+
+                w_apps, w_exes, w_kws, _ = resolve_builtin_scenario(
+                    "work", base_cfg, extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[str(apps_dir)]
+                )
+                w_names = {a["appName"].lower() for a in w_apps}
+                self.assertEqual(w_names, {"qbittorrent.exe"})
+                self.assertTrue({"code.exe", "cursor.exe", "chrome.exe"}.issubset(set(w_exes)))
+                self.assertTrue({"chatgpt", "claude"}.issubset(set(w_kws)))
+
+                a_apps, a_exes, a_kws, _ = resolve_builtin_scenario(
+                    "all_vpn", base_cfg, extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[str(apps_dir)]
+                )
+                self.assertEqual(a_apps, [])
+                self.assertIn("customvpn.exe", a_exes)
+                self.assertIn("mycustomkw", a_kws)
 
 
 if __name__ == "__main__":

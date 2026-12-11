@@ -8,6 +8,7 @@ import struct
 import subprocess
 import time
 import winreg
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -175,6 +176,49 @@ def _write_except_apps_to_registry(updated_apps: list[dict]) -> None:
             raise RuntimeError("Не удалось верифицировать записанный список ExceptApps в реестре")
 
 
+def apply_except_apps_list(
+    apps: list[dict],
+    backup_dir: Path | None = None,
+    restart_amnezia: bool = True,
+    amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
+) -> int:
+    """Полностью заменить список ExceptApps в реестре (сценарии и восстановление бэкапа)."""
+    if not isinstance(apps, list):
+        raise ValueError("Список приложений должен быть list[dict]")
+
+    normalized: list[dict] = []
+    seen: set[str] = set()
+    for item in apps:
+        if not isinstance(item, dict):
+            raise ValueError("Некорректный элемент в списке приложений")
+        raw_path = str(item.get("appPath", "")).strip()
+        if not raw_path:
+            raise ValueError("В элементе отсутствует 'appPath'")
+        qt_path = _normalize_qt_path(raw_path)
+        key = qt_path.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        app_name = str(item.get("appName", "")).strip() or os.path.basename(qt_path)
+        pkg_name = str(item.get("packageName", ""))
+        normalized.append({"appName": app_name, "appPath": qt_path, "packageName": pkg_name})
+
+    current_apps = read_except_apps()
+    if backup_dir is not None:
+        _write_backup(backup_dir, current_apps)
+
+    was_running = False
+    if restart_amnezia:
+        was_running = _stop_amnezia_ui()
+
+    _write_except_apps_to_registry(normalized)
+
+    if restart_amnezia and was_running:
+        _launch_amnezia_ui(amnezia_exe)
+
+    return len(normalized)
+
+
 def restore_except_apps_from_backup(
     backup_file: str | Path,
     backup_dir: Path | None = None,
@@ -186,38 +230,75 @@ def restore_except_apps_from_backup(
     data = json.loads(src.read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("Файл резервной копии должен содержать JSON-массив")
+    return apply_except_apps_list(
+        data,
+        backup_dir=backup_dir,
+        restart_amnezia=restart_amnezia,
+        amnezia_exe=amnezia_exe,
+    )
 
-    restored: list[dict] = []
-    seen: set[str] = set()
-    for item in data:
-        if not isinstance(item, dict):
-            raise ValueError("Некорректный элемент в файле резервной копии")
-        raw_path = str(item.get("appPath", "")).strip()
-        if not raw_path:
-            raise ValueError("В элементе резервной копии отсутствует 'appPath'")
-        qt_path = _normalize_qt_path(raw_path)
-        key = qt_path.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        app_name = str(item.get("appName", "")).strip() or os.path.basename(qt_path)
-        pkg_name = str(item.get("packageName", ""))
-        restored.append({"appName": app_name, "appPath": qt_path, "packageName": pkg_name})
 
-    current_apps = read_except_apps()
-    if backup_dir is not None:
-        _write_backup(backup_dir, current_apps)
+@dataclass(frozen=True)
+class SplitTunnelHealth:
+    """Состояние настроек раздельного туннелирования в реестре AmneziaVPN."""
 
+    enabled: bool
+    raw_enabled: str
+    route_mode: int | None
+    ok: bool
+
+
+def check_split_tunnel_health() -> SplitTunnelHealth:
+    """Проверить, включён ли режим 'Приложения из списка работают без VPN' (routeMode=2)."""
+    raw_enabled = ""
+    enabled = False
+    route_mode: int | None = None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ) as key:
+            try:
+                val, _ = winreg.QueryValueEx(key, "appsSplitTunnelingEnabled")
+                raw_enabled = str(val).strip()
+                enabled = raw_enabled.lower() == "true" or raw_enabled == "1"
+            except OSError:
+                pass
+            try:
+                rm, _ = winreg.QueryValueEx(key, "appsRouteMode")
+                route_mode = int(rm)
+            except (OSError, TypeError, ValueError):
+                pass
+    except OSError:
+        return SplitTunnelHealth(enabled=False, raw_enabled="", route_mode=None, ok=False)
+
+    return SplitTunnelHealth(
+        enabled=enabled,
+        raw_enabled=raw_enabled,
+        route_mode=route_mode,
+        ok=bool(enabled and route_mode == 2),
+    )
+
+
+def repair_split_tunnel_settings(
+    restart_amnezia: bool = True,
+    amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
+) -> SplitTunnelHealth:
+    """Восстановить параметры split-tunneling в реестре AmneziaVPN без изменения ExceptApps."""
     was_running = False
     if restart_amnezia:
         was_running = _stop_amnezia_ui()
 
-    _write_except_apps_to_registry(restored)
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        REG_PATH,
+        0,
+        winreg.KEY_SET_VALUE | winreg.KEY_READ,
+    ) as key:
+        winreg.SetValueEx(key, "appsSplitTunnelingEnabled", 0, winreg.REG_SZ, "true")
+        winreg.SetValueEx(key, "appsRouteMode", 0, winreg.REG_DWORD, 2)
 
     if restart_amnezia and was_running:
         _launch_amnezia_ui(amnezia_exe)
 
-    return len(restored)
+    return check_split_tunnel_health()
 
 
 def update_except_apps(
