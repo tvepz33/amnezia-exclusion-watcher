@@ -1,0 +1,17 @@
+name: "Feature Request / Предложить улучшение"
+description: "Suggest a new feature or game launcher / Предложить новую функцию или лаунчер"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: "Your idea / Суть предложения"
+      placeholder: "Describe the feature, launcher, or routing preset you'd like to see."
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: "Use case / Зачем это нужно"
+      placeholder: "Explain your workflow or problem this solves."

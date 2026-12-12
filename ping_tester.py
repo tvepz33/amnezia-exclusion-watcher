@@ -436,7 +436,7 @@ def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "AmneziaExclusionWatcher/1.6"},
+                headers={"User-Agent": "AmneziaExclusionWatcher/1.7"},
             )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -519,3 +519,72 @@ def single_ping_probe(
         if tcp_avg is not None:
             return tcp_avg, "TCP"
     return None, "ICMP"
+
+
+def format_ping_report(
+    mode: str,
+    *,
+    history: list[CurrentVpnProbe],
+    servers: list[PingServer],
+    results: dict[tuple[str, int | None], PingResult],
+    live_target: str,
+    live_samples: list[float | None],
+    lang: str = "ru",
+) -> str:
+    """Сформировать текстовый отчёт замеров пинга для буфера обмена."""
+    is_ru = str(lang).lower().startswith("ru")
+    lines: list[str] = [
+        f"AmneziaVPN Exclusion Watcher — Ping Report ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})"
+    ]
+
+    if mode == "cur":
+        lines.append("Mode: Current VPN" if not is_ru else "Режим: Текущий VPN")
+        if not history:
+            lines.append("No probe history yet." if not is_ru else "История проверок пуста.")
+            return "\n".join(lines)
+        for p in history[:15]:
+            avg_s = f"{p.avg_ms:.1f} ms" if p.avg_ms is not None else "—"
+            jit_s = f"{p.jitter_ms:.1f} ms" if p.jitter_ms is not None else "—"
+            lines.append(f"[{p.timestamp}] {p.location} ({p.ip}) | avg={avg_s} | jitter={jit_s}")
+        return "\n".join(lines)
+
+    if mode == "srv":
+        lines.append("Mode: Servers / .conf" if not is_ru else "Режим: Серверы / .conf")
+        if not servers:
+            lines.append("Server list is empty." if not is_ru else "Список серверов пуст.")
+            return "\n".join(lines)
+        for srv in servers:
+            res = results.get((srv.host, srv.port))
+            if res is None:
+                lines.append(f"{srv.name} ({srv.address_label()}): not measured")
+                continue
+            avg_s = f"{res.avg_ms:.1f} ms" if res.avg_ms is not None else "timeout"
+            min_s = f"{res.min_ms:.1f} ms" if res.min_ms is not None else "—"
+            jit_s = f"{res.jitter_ms:.1f} ms" if res.jitter_ms is not None else "—"
+            lines.append(
+                f"{srv.name} ({srv.address_label()}): avg={avg_s} | min={min_s} | jitter={jit_s} | loss={res.loss_pct}% ({res.method})"
+            )
+        return "\n".join(lines)
+
+    lines.append("Mode: Live Monitor" if not is_ru else "Режим: Живой монитор")
+    lines.append(f"Target: {live_target}" if not is_ru else f"Цель: {live_target}")
+    total = len(live_samples)
+    if total == 0:
+        lines.append("No samples recorded." if not is_ru else "Нет собранных проб.")
+        return "\n".join(lines)
+    valid = [v for v in live_samples if v is not None]
+    loss_pct = round((total - len(valid)) * 100 / total)
+    last_v = live_samples[-1]
+    last_s = f"{last_v:.1f} ms" if last_v is not None else "timeout"
+    if valid:
+        mn_s = f"{min(valid):.1f} ms"
+        av_s = f"{sum(valid) / len(valid):.1f} ms"
+        mx_s = f"{max(valid):.1f} ms"
+        jt = calc_jitter(valid)
+        jt_s = f"{jt:.1f} ms" if jt is not None else "—"
+    else:
+        mn_s = av_s = mx_s = jt_s = "—"
+    lines.append(
+        f"Samples={total} | last={last_s} | min={mn_s} | avg={av_s} | max={mx_s} | jitter={jt_s} | loss={loss_pct}%"
+    )
+    return "\n".join(lines)

@@ -156,6 +156,33 @@ def list_backups(backup_dir: Path) -> list[Path]:
     return files
 
 
+def get_latest_backup(backup_dir: Path) -> Path | None:
+    """Вернуть самый свежий файл резервной копии ExceptApps (или None)."""
+    files = list_backups(backup_dir)
+    if not files:
+        return None
+    dated = [p for p in files if p.name != "except_apps_backup.json"]
+    return dated[0] if dated else files[0]
+
+
+def undo_last_backup(
+    backup_dir: Path,
+    restart_amnezia: bool = True,
+    amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
+) -> tuple[int, str]:
+    """Откатить ExceptApps к последнему бэкапу и вернуть (число_записей, имя_файла)."""
+    latest = get_latest_backup(backup_dir)
+    if latest is None:
+        raise FileNotFoundError("Нет доступных резервных копий ExceptApps")
+    count = restore_except_apps_from_backup(
+        latest,
+        backup_dir=backup_dir,
+        restart_amnezia=restart_amnezia,
+        amnezia_exe=amnezia_exe,
+    )
+    return count, latest.name
+
+
 def _write_except_apps_to_registry(updated_apps: list[dict]) -> None:
     encoded = encode_except_apps(updated_apps)
     if decode_except_apps(encoded) != updated_apps:

@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to **AmneziaVPN Exclusion Watcher** are documented in this file.
+
+## [v1.7.0] — 2026-12-13
+### Added
+- **Active Scenario Persistence & Auto-Switch:** tracks `active_scenario` in `config.json`, highlights active scenarios with a Home badge and tray radio checkmarks, and optionally auto-switches to **🎬 Streaming** when `obs64.exe` / Streamlabs / XSplit starts (`auto_switch_streaming`), restoring the previous profile when it exits.
+- **Route Inspector (`Routes`):** lists running visible Windows apps with real-time route badges (`Direct` vs `Via VPN`) and reasons (`ExceptApps`, `VPN Rule`, `Default`), allowing 1-click route toggling.
+- **Scenario Diff Preview & 1-Click Undo:** previews `+added` / `-removed` bypass changes and VPN rule counts before applying any scenario, and adds an **↩ Undo** button to roll back to the latest timestamped backup.
+- **Smart Noise Cleanup (`Clean Noise`):** scans `ExceptApps` for leftover crash reporters, updaters, and helpers and offers a checkbox cleanup modal.
+- **Deferred AmneziaVPN Restart (`defer_amnezia_restart`):** writes registry changes without interrupting active calls or games immediately, showing a yellow **Restart Now** banner on Home until convenient.
+- **Dynamic Tray Status Badge & Tooltip:** overlays a colored status dot (`connected`, `no_tunnel`, `stopped`, `pending`) onto the tray icon and shows active profile, tunnel, bypass count, and pending state in the tray tooltip.
+- **Ping Monitor Alerts & Report Export:** adds a configurable latency alert threshold line (`Alert (ms)`) + alert highlight in **Live Monitor**, plus **Copy Report** across all Ping Test modes.
+- **Repository Polish:** modularized UI (`ui_helpers.py`, `ui_dialogs.py`, `ui_home.py`, `ui_bypass.py`, `ui_vpn.py`, `ui_ping.py`, `ui_settings.py`, `ui.py`), added screenshots gallery, automated tag-triggered GitHub Releases with `SHA256SUMS.txt`, Issue templates, and SmartScreen FAQ.
+
+## [v1.6.0] — 2026-12-11
+### Added
+- **5 Built-in Smart Routing Scenarios + Custom Profiles:** `🎮 Gaming`, `🎬 Streaming`, `⚡ Everyday`, `💼 Work & AI`, and `🛡️ All via VPN` with per-store automatic app discovery.
+- **1-Click Self-Updater:** downloads the latest `.exe` from GitHub Releases and performs a clean swap + restart.
+- **Network Diagnostics & Split-Tunnel Health Check:** validates `appsSplitTunnelingEnabled` / `appsRouteMode` with a 1-click **Fix** banner and diagnostics modal (external IP/country, DNS servers, client/tunnel state).
+- **Native Win32 Drag-and-Drop (`.exe` & `.lnk`)** in Bypass List and Apps via VPN.
+- **Grouped Confirmations & Reactive Install Detector** for newly created folders in `watch_dirs`.
+- **Extended Game Store Discovery:** GOG Galaxy, Xbox Game Pass (`XboxGames`), VK Play, Lesta, Wargaming, Rockstar, HoYoPlay, PrismLauncher, ModrinthApp, CurseForge.
+- **Live Ping Monitor** (sparkline chart + min/avg/max/Jitter + packet loss %).
+- **VPN Drop Tray Notification**, dead bypass path highlighting (`⚠` + **Clean Dead**), **Activity Log** (`events.json`), and **`Ctrl+Alt+B` global hotkey**.
+
+## [v1.5.0] — 2026-12-11
+### Added
+- **Bypass List Manager (`ExceptApps`) & Running Apps Picker** with 1-click **Move to VPN**.
+- **Fullscreen DND** using Windows `SHQueryUserNotificationState` + deferred review banner.
+- **Live AmneziaVPN Status & Restart Button** on Home.
+- **Server Ping Test Overhaul:** Current VPN probe history, Jitter calculation, `★` fastest highlight, Gaming EU/US presets, and VPN quick presets.
+- **Directory & Ignore Editors**, timestamped backups (`backups\except_apps_*.json`), JSON profile export/import, and GitHub update checker.
+
+## [v1.4.0] — 2026-12-10
+### Added
+- Modern **`customtkinter`** UI with Windows DWM titlebar styling and **3 live-switchable themes** (`Amnezia Dark`, `Cyber Neon`, `Windows 11 Fluent`).
+
+## [v1.3.0] — 2026-12-10
+### Added
+- Unified **5-tab Dashboard** window with **Home** KPI summary cards and navigation pills.
+
+## [v1.2.0] — 2026-12-10
+### Added
+- Server **Ping Test** (Current VPN & custom servers / `.conf` import) and **RU / EN** bilingual UI.
+
+## [v1.0.0] – [v1.1.0] — 2026-12-09
+### Added
+- Initial portable AmneziaVPN `ExceptApps` watcher, auto-cleanup of uninstalled apps, single-file `.exe` packaging, and **Apps via VPN** manager.

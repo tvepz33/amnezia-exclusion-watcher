@@ -8,6 +8,7 @@ import re
 import winreg
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -718,4 +719,71 @@ def discover_apps_by_exe_names(
                 found_map.setdefault(full_path.lower(), full_path)
 
     return sorted(found_map.values(), key=str.lower)
+
+
+@dataclass(frozen=True)
+class AppRouteStatus:
+    """Текущий маршрут запущенного приложения ('direct' | 'vpn') и причина."""
+
+    app: Any
+    route: str
+    reason: str
+
+
+def inspect_running_apps_routes(
+    running_apps: list[Any],
+    except_apps: list[dict],
+    protected_names: set[str],
+    protected_substrings: list[str],
+    protected_keywords: list[str] | None = None,
+) -> list[AppRouteStatus]:
+    """Определить для каждого запущенного приложения: напрямую (обход) или через VPN."""
+    bypass_paths = {
+        normalize_win_path(str(entry.get("appPath", ""))).lower()
+        for entry in except_apps
+        if str(entry.get("appPath", "")).strip()
+    }
+    norm_names = {n.strip().lower() for n in protected_names if n and n.strip()}
+    norm_subs = [s.strip().lower().replace("/", "\\") for s in protected_substrings if s and s.strip()]
+    norm_kws = [k.strip().lower() for k in (protected_keywords or []) if k and k.strip()]
+
+    statuses: list[AppRouteStatus] = []
+    for app in running_apps:
+        win_path = normalize_win_path(str(getattr(app, "exe_path", ""))).lower()
+        base = os.path.basename(win_path)
+        if win_path in bypass_paths:
+            statuses.append(AppRouteStatus(app=app, route="direct", reason="except_apps"))
+        elif (
+            base in norm_names
+            or any(sub in win_path for sub in norm_subs)
+            or any(kw in win_path for kw in norm_kws)
+        ):
+            statuses.append(AppRouteStatus(app=app, route="vpn", reason="protected_rule"))
+        else:
+            statuses.append(AppRouteStatus(app=app, route="vpn", reason="default_vpn"))
+    return statuses
+
+
+def find_noisy_except_apps(
+    existing_except_apps: list[dict],
+    noise_re: re.Pattern[str],
+) -> list[tuple[str, str]]:
+    """Найти в ExceptApps служебный шум (crashpad, updater, helper и т.п.)."""
+    noisy: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for entry in existing_except_apps:
+        raw_path = str(entry.get("appPath", "")).strip()
+        if not raw_path:
+            continue
+        win_path = normalize_win_path(raw_path)
+        key = win_path.lower()
+        if key in seen:
+            continue
+        base = os.path.basename(win_path)
+        if noise_re.search(base) or _HELPER_NAME_RE.search(base):
+            seen.add(key)
+            name = str(entry.get("appName", "")).strip() or base
+            noisy.append((name, win_path))
+    noisy.sort(key=lambda item: (item[0].lower(), item[1].lower()))
+    return noisy
 

@@ -12,6 +12,18 @@ A lightweight, portable single-file Windows utility (`.exe`) that automates appl
 
 ---
 
+## Screenshots
+
+| Home (Cyber Neon, RU) | Home (Windows 11 Fluent, EN) |
+| :---: | :---: |
+| ![Home Cyber Neon](assets/screenshots/home_cyber.png) | ![Home Windows 11 Fluent](assets/screenshots/home_fluent.png) |
+
+| Live Ping Monitor (Amnezia Dark) |
+| :---: |
+| ![Live Ping Monitor](assets/screenshots/ping_live.png) |
+
+---
+
 ## Why This Tool Exists
 
 In **AmneziaVPN for Windows**, application-based split tunneling only works in bypass/exclusion mode (*"apps from the list work without VPN"*). If you want only specific apps (for example, **Chrome, Telegram, Discord**) to go through the VPN while keeping all games and other desktop apps direct for lowest latency, you otherwise have to manually add every newly installed or updated game and clean up uninstalled ones.
@@ -20,9 +32,11 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 
 - **Detects newly installed & updated apps/games** (hourly by default + real-time **reactive install detector**) and always asks for your confirmation before adding them to AmneziaVPN's bypass list (with **smart per-game/folder grouping**).
 - **Smart update handling:** detects versioned-folder updates (such as `EA Desktop`) and offers to replace the outdated path with the new one.
-- **Automatic cleanup & dead-path detection:** removes uninstalled/deleted apps from both AmneziaVPN's `ExceptApps` list and the local state cache (with safeguards against temporarily unmounted/offline drives), highlights dead paths with `⚠` in Bypass List, and adds a **Clean Dead** button.
-- **Unified Main Window (5 Tabs):** a clean **Home** hub with KPI summary cards, **live AmneziaVPN status** (client, service, active tunnel), **Activity Log**, and one-click restart button, plus **Bypass List**, **Apps via VPN**, **Ping Test**, and **Settings** (closing `✕` minimizes to the system tray).
-- **5 Built-in Scenario Profiles + Custom Profiles:** switch in 1 click from Home or the tray **Scenarios** submenu between built-in routing presets (**🎮 Gaming**, **🎬 Streaming**, **⚡ Everyday**, **💼 Work & AI**, **🛡️ All via VPN**) or save your own routing profiles.
+- **Automatic cleanup, dead-path detection & Smart Noise Cleanup:** removes uninstalled/deleted apps from both AmneziaVPN's `ExceptApps` list and the local state cache (with safeguards against temporarily unmounted/offline drives), highlights dead paths with `⚠` (**Clean Dead** button), and finds leftover crash reporters/updaters via **Clean Noise**.
+- **Unified Main Window (Modular Architecture, 5 Tabs):** a clean **Home** hub with KPI summary cards, **live AmneziaVPN status** (client, service, active tunnel), **Route Inspector (`Routes`)** showing whether each running app is going Direct or via VPN with 1-click toggling, **Activity Log**, and one-click restart button, plus **Bypass List**, **Apps via VPN**, **Ping Test**, and **Settings** (closing `✕` minimizes to the system tray).
+- **5 Built-in Scenario Profiles + Diff Preview, 1-Click Undo & Streaming Auto-Switch:** switch in 1 click from Home or the tray **Scenarios** submenu between built-in routing presets (**🎮 Gaming**, **🎬 Streaming**, **⚡ Everyday**, **💼 Work & AI**, **🛡️ All via VPN**) or custom profiles with an **✓ Active** badge, **Diff Preview** modal (`+added` / `-removed`), **↩ Undo** rollback button, and optional auto-switching to **🎬 Streaming** when OBS / Streamlabs / XSplit launches.
+- **Deferred AmneziaVPN Restart:** `defer_amnezia_restart` lets you save registry edits silently without interrupting an active voice call or match, surfacing a **Restart Now** banner on Home until you are ready.
+- **Dynamic Tray Status Badge & Detailed Tooltip:** overlays a live status dot on the tray icon (🟢 VPN active, 🟡 no tunnel, 🔴 stopped / split-tunnel error, 🔵 pending DND items) and displays the active profile, tunnel, and bypass count on hover.
 - **Network Diagnostics & Split-Tunneling Integrity Check:** automatically checks AmneziaVPN registry settings (`appsSplitTunnelingEnabled` / `appsRouteMode`) with a 1-click **Fix** banner, plus a **Network Diagnostics** dialog (external IP/country, active DNS servers, client/service & tunnel state).
 - **Do Not Disturb (DND) & VPN Drop Alerts:** detects fullscreen apps via Windows API (`SHQueryUserNotificationState`), defers popup prompts until exit with a **Review Now** banner, and notifies you in the system tray if the active VPN tunnel drops unexpectedly.
 - **Bypass List Manager (`ExceptApps`), Running Picker & Drag-and-Drop:** live search across current AmneziaVPN exclusions, drag-and-drop `.exe` files or `.lnk` shortcuts directly into the window, **From Running...** picker from visible Windows apps, global hotkey **`Ctrl+Alt+B`** to add the active foreground app, remove entries, or move selected apps to **Route via VPN** in one click.
@@ -31,7 +45,7 @@ In **AmneziaVPN for Windows**, application-based split tunneling only works in b
 - **Server Ping Test (3 Modes, Jitter & Live Monitor):**
   - *Current VPN* — detects external IP/country, measures latency and **Jitter** to Cloudflare, Google, Discord, and Telegram, highlights `★` fastest location, and saves history to `state.json`;
   - *My Servers / `.conf`* — imports AmneziaWG `.conf` files or custom IP/domain/`vless://` servers, includes **+ Gaming EU/US** presets, runs parallel ICMP/TCP pings with **Jitter**, and sorts fastest-first;
-  - *Live Monitor* — continuous real-time latency probing with a live sparkline chart, min/avg/max/Jitter, and packet loss percentage.
+  - *Live Monitor* — continuous real-time latency probing with a live sparkline chart, configurable threshold alert line (`Alert (ms)`), spike/loss highlight, and **Copy Report** export across all Ping Test tabs.
 - **Settings, Timestamped Backups, Profiles & 1-Click Self-Updater:** built-in UI editors for `watch_dirs` and `ignored` apps, timestamped backup history (`backups\except_apps_*.json`) with one-click restore, JSON profile export/import, and automatic checking plus **1-click self-update** from **GitHub Releases** (downloads the new `.exe`, swaps it cleanly, and restarts).
 - **Extended Zero-Config Portability:** on first launch, automatically locates `AmneziaVPN.exe`, all **Steam** libraries (via Registry & `libraryfolders.vdf`), **Epic Games**, **GOG Galaxy**, **Xbox Game Pass (`XboxGames`)**, **VK Play**, **Lesta / Wargaming**, **EA Desktop**, **Ubisoft Connect**, **Battle.net**, **Riot Games**, **Rockstar**, **HoYoPlay**, Minecraft launchers (`PrismLauncher`, `ModrinthApp`, `CurseForge`), `Program Files`, `AppData\Local\Programs`, and other standard directories.
 - **Bilingual UI (Russian / English):** auto-detects Windows UI language on first run; switch anytime in the first-run wizard or via the tray **Язык / Language** submenu.
@@ -85,6 +99,9 @@ Key `config.json` options:
 - `reactive_watch` — reactive detector for newly created folders/installs inside `watch_dirs` with a settle delay (`true` / `false`).
 - `notify_vpn_drop` — send a tray notification if the active AmneziaVPN tunnel drops (`true` / `false`).
 - `global_hotkey_enabled` — enable the `Ctrl+Alt+B` global hotkey to quickly add the foreground app to the bypass list (`true` / `false`).
+- `active_scenario` — last applied scenario profile (highlighted on Home and in the tray submenu).
+- `auto_switch_streaming` — automatically switch to `🎬 Streaming` when OBS / Streamlabs / XSplit is running (`true` / `false`).
+- `defer_amnezia_restart` — defer restarting `AmneziaVPN.exe` after registry updates and show a reminder banner instead (`true` / `false`).
 - `scenario_profiles` — saved custom routing scenario profiles.
 - `watch_dirs` — list of monitored directories (auto-generated on first run).
 - `protected_exe_names`, `protected_keywords`, `protected_path_substrings` — apps and keywords that must always use VPN.
@@ -113,7 +130,19 @@ python make_icon.py
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name AmneziaExclusionWatcher --icon assets\app_icon.ico --add-data "assets\app_icon.ico;assets" --hidden-import pystray._win32 --collect-all customtkinter app_entry.py
 ```
 
-The built executable will be placed at `dist\AmneziaExclusionWatcher.exe`. Automated builds also run via GitHub Actions ([build.yml](.github/workflows/build.yml)).
+The built executable will be placed at `dist\AmneziaExclusionWatcher.exe`. Automated builds and tag releases with `SHA256SUMS.txt` also run via GitHub Actions ([build.yml](.github/workflows/build.yml)). Full version history is available in [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## FAQ
+
+### Why does Windows SmartScreen show a warning on first launch?
+Because this is an open-source MIT-licensed utility distributed without a paid commercial EV code-signing certificate, **Windows Defender SmartScreen** may prompt on a newly downloaded release (*"More info → Run anyway"*). You can always verify integrity by:
+1. Checking the SHA-256 hash of `AmneziaExclusionWatcher.exe` against `SHA256SUMS.txt` in the corresponding [Release](https://github.com/tvepz33/amnezia-exclusion-watcher/releases):
+   ```powershell
+   Get-FileHash .\AmneziaExclusionWatcher.exe -Algorithm SHA256
+   ```
+2. Inspecting the source code or building locally from source / downloading build artifacts directly from [GitHub Actions](https://github.com/tvepz33/amnezia-exclusion-watcher/actions).
 
 ---
 

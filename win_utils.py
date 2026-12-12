@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 GITHUB_REPO = "tvepz33/amnezia-exclusion-watcher"
 
 VPN_APP_PRESETS: dict[str, dict[str, list[str]]] = {
@@ -66,6 +66,16 @@ STREAMING_BYPASS_EXES: frozenset[str] = frozenset(
         "streamdeck.exe",
         "nvidia broadcast.exe",
         "nvidia share.exe",
+    }
+)
+
+STREAMING_TRIGGER_EXES: frozenset[str] = frozenset(
+    {
+        "obs64.exe",
+        "obs32.exe",
+        "streamlabs obs.exe",
+        "streamlabs desktop.exe",
+        "xsplit.core.exe",
     }
 )
 
@@ -202,6 +212,9 @@ PROFILE_CONFIG_KEYS = (
     "reactive_watch",
     "notify_vpn_drop",
     "global_hotkey_enabled",
+    "active_scenario",
+    "auto_switch_streaming",
+    "defer_amnezia_restart",
     "scenario_profiles",
     "watch_dirs",
     "protected_exe_names",
@@ -237,8 +250,32 @@ _ADAPTER_NOISE_SUBSTRINGS = (
     "vmware",
     "bluetooth",
 )
-_AMNEZIA_PRIORITY_KEYWORDS = ("amnezia", "wintun", "wireguard")
-_OTHER_VPN_KEYWORDS = ("openvpn", "tap-windows", "xray", "sing-box", "happ", "tun", "vpn")
+_AMNEZIA_STRICT_KEYWORDS = ("amnezia", "amn", "awg")
+_FOREIGN_VPN_KEYWORDS = (
+    "happ",
+    "hiddify",
+    "nekoray",
+    "nekobox",
+    "v2ray",
+    "sing-box",
+    "singbox",
+    "clash",
+    "mihomo",
+    "flclash",
+    "throne",
+    "xray",
+    "outline",
+    "mullvad",
+    "proton",
+    "nordlynx",
+    "tailscale",
+    "zerotier",
+    "radmin",
+    "hamachi",
+    "cloudflare",
+    "warp",
+)
+_GENERIC_TUNNEL_KEYWORDS = ("wintun", "wireguard", "openvpn", "tap-windows", "tun", "vpn")
 
 
 @dataclass(frozen=True)
@@ -259,6 +296,8 @@ class AmneziaStatus:
     service_running: bool
     tunnel_active: bool
     tunnel_name: str
+    other_vpn_active: bool = False
+    other_vpn_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -443,21 +482,19 @@ def _list_running_exe_names() -> set[str]:
     return names
 
 
-def _find_active_vpn_tunnel() -> str | None:
-    """Найти активный VPN-туннель среди сетевых адаптеров через iphlpapi.GetIfTable2."""
+def _list_active_adapters() -> list[tuple[str, str, int]]:
+    """Получить список активных (Up, не Loopback) сетевых адаптеров (alias, desc, if_type)."""
     iphlpapi = ctypes.windll.iphlpapi
     tbl_ptr = ctypes.c_void_p()
     try:
         res = iphlpapi.GetIfTable2(ctypes.byref(tbl_ptr))
     except Exception:
-        return None
+        return []
     if res != 0 or not tbl_ptr.value:
-        return None
+        return []
 
     row_size = ctypes.sizeof(_MIB_IF_ROW2)
-    priority_matches: list[str] = []
-    other_matches: list[str] = []
-
+    adapters: list[tuple[str, str, int]] = []
     try:
         num_entries = ctypes.c_ulong.from_address(tbl_ptr.value).value
         base = tbl_ptr.value + 8
@@ -467,41 +504,69 @@ def _find_active_vpn_tunnel() -> str | None:
                 continue
             alias = (row.Alias or "").strip()
             desc = (row.Description or "").strip()
-            combined = f"{alias} {desc}".lower()
-            if any(noise in combined for noise in _ADAPTER_NOISE_SUBSTRINGS):
-                continue
-
-            label = alias or desc or f"IF-{row.InterfaceIndex}"
-            if any(kw in combined for kw in _AMNEZIA_PRIORITY_KEYWORDS):
-                priority_matches.append(label)
-            elif row.Type in (53, 131) or any(kw in combined for kw in _OTHER_VPN_KEYWORDS):
-                other_matches.append(label)
+            adapters.append((alias, desc, int(row.Type)))
     except Exception:
-        return None
+        return []
     finally:
         try:
             iphlpapi.FreeMibTable(tbl_ptr)
         except Exception:
             pass
+    return adapters
 
-    if priority_matches:
-        return priority_matches[0]
-    if other_matches:
-        return other_matches[0]
-    return None
+
+def classify_vpn_adapters(
+    adapters: list[tuple[str, str, int]],
+    ui_running: bool,
+    service_running: bool,
+) -> tuple[str | None, str | None]:
+    """Разделить активные туннели на (туннель_AmneziaVPN, туннель_другого_VPN)."""
+    amnezia_matches: list[str] = []
+    foreign_matches: list[str] = []
+    generic_matches: list[str] = []
+
+    for alias, desc, if_type in adapters:
+        combined = f"{alias} {desc}".lower()
+        if any(noise in combined for noise in _ADAPTER_NOISE_SUBSTRINGS):
+            continue
+        label = alias or desc or f"IF-{if_type}"
+        if any(kw in combined for kw in _AMNEZIA_STRICT_KEYWORDS):
+            amnezia_matches.append(label)
+        elif any(kw in combined for kw in _FOREIGN_VPN_KEYWORDS):
+            foreign_matches.append(label)
+        elif if_type in (53, 131) or any(kw in combined for kw in _GENERIC_TUNNEL_KEYWORDS):
+            generic_matches.append(label)
+
+    amnezia_tunnel: str | None = None
+    if amnezia_matches and (ui_running or service_running):
+        amnezia_tunnel = amnezia_matches[0]
+    elif ui_running and generic_matches:
+        amnezia_tunnel = generic_matches[0]
+
+    other_vpn: str | None = None
+    if foreign_matches:
+        other_vpn = foreign_matches[0]
+    elif not ui_running and amnezia_tunnel is None and generic_matches:
+        other_vpn = generic_matches[0]
+
+    return amnezia_tunnel, other_vpn
 
 
 def get_amnezia_status() -> AmneziaStatus:
-    """Получить статус AmneziaVPN (клиент, служба, активный туннель) без запуска подпроцессов."""
+    """Получить статус AmneziaVPN (клиент, служба, активный туннель) без ложного срабатывания на другие VPN."""
     exes = _list_running_exe_names()
     ui_running = "amneziavpn.exe" in exes
     service_running = "amneziavpn-service.exe" in exes
-    tunnel_name = _find_active_vpn_tunnel()
+    amnezia_tunnel, other_vpn = classify_vpn_adapters(
+        _list_active_adapters(), ui_running, service_running
+    )
     return AmneziaStatus(
         ui_running=ui_running,
         service_running=service_running,
-        tunnel_active=tunnel_name is not None,
-        tunnel_name=tunnel_name or "",
+        tunnel_active=amnezia_tunnel is not None,
+        tunnel_name=amnezia_tunnel or "",
+        other_vpn_active=other_vpn is not None,
+        other_vpn_name=other_vpn or "",
     )
 
 
@@ -1126,3 +1191,20 @@ class GlobalHotkeyListener:
         self._thread = None
         self._tid = None
         self.registered = False
+
+
+def detect_streaming_app_running(
+    running_apps: list[RunningApp] | None = None,
+) -> str | None:
+    """Определить, запущен ли софт для стриминга (OBS, Streamlabs, XSplit)."""
+    if running_apps is not None:
+        for app in running_apps:
+            if app.name.strip().lower() in STREAMING_TRIGGER_EXES:
+                return app.name.strip()
+        return None
+
+    proc_names = _list_running_exe_names()
+    for candidate in sorted(STREAMING_TRIGGER_EXES):
+        if candidate in proc_names:
+            return candidate
+    return None

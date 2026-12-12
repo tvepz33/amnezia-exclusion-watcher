@@ -14,6 +14,8 @@ import winreg
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 import amnezia_registry
 import autostart
 import i18n
@@ -23,24 +25,32 @@ from amnezia_registry import (
     check_split_tunnel_health,
     decode_except_apps,
     encode_except_apps,
+    get_latest_backup,
     list_backups,
     read_except_apps,
     repair_split_tunnel_settings,
     restore_except_apps_from_backup,
+    undo_last_backup,
 )
 from app_entry import (
     DEFAULT_NOISE_REGEX,
+    ScenarioDiff,
     build_scenarios_submenu,
     build_theme_submenu,
+    build_tray_status_image,
     find_builtin_scenario_key,
+    format_tray_tooltip,
     get_builtin_scenario_titles,
+    preview_scenario_diff,
     resolve_builtin_scenario,
 )
 from ping_tester import (
     GAMING_PRESET_SERVERS,
     CurrentVpnProbe,
+    PingResult,
     PingServer,
     calc_jitter,
+    format_ping_report,
     icmp_ping,
     icmp_ping_detailed,
     parse_conf_file,
@@ -53,8 +63,11 @@ from ping_tester import (
 from win_utils import (
     ActivityLog,
     AmneziaStatus,
+    RunningApp,
     UpdateInfo,
     check_github_update,
+    classify_vpn_adapters,
+    detect_streaming_app_running,
     download_update_exe,
     export_profile,
     extract_exe_paths_from_drop,
@@ -71,6 +84,7 @@ from win_utils import (
 from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, get_theme, normalize_theme
 from ui import MainAppWindow
 from scanner import (
+    AppRouteStatus,
     Candidate,
     discover_apps_by_exe_names,
     discover_default_watch_dirs,
@@ -79,8 +93,10 @@ from scanner import (
     discover_steam_libraries,
     find_candidates,
     find_matching_except_apps,
+    find_noisy_except_apps,
     find_removed_except_apps,
     group_candidates_by_app,
+    inspect_running_apps_routes,
     parse_protected_input,
     parse_steam_libraryfolders_vdf,
     prune_missing_paths,
@@ -947,6 +963,11 @@ class TestAmneziaWatcher(unittest.TestCase):
             "ignored_exes": [r"C:\Games\ignored.exe"],
             "scenario_names": ["MyCustom"],
             "scenario_counts": {"MyCustom": 3},
+            "active_scenario": "gaming",
+            "has_backup": True,
+            "pending_restart": True,
+            "auto_switch_streaming": True,
+            "defer_amnezia_restart": True,
             "poll_interval_seconds": 3600,
             "auto_remove_deleted": True,
             "restart_on_auto_remove": False,
@@ -972,6 +993,7 @@ class TestAmneziaWatcher(unittest.TestCase):
             on_open_config=lambda: None,
             on_open_folder=lambda: None,
             on_quit_app=lambda: None,
+            on_undo_backup=lambda: "undone",
             start_hidden=True,
         )
         try:
@@ -1026,8 +1048,18 @@ class TestAmneziaWatcher(unittest.TestCase):
 
             win.refresh_stats()
             win.reload_snapshot()
+            self.assertIn("v1.7", str(win._version_badge.cget("text")))
             self.assertIn("AmneziaWG", str(win._amnezia_status_lbl.cget("text")))
             self.assertTrue(bool(str(win._amnezia_restart_btn.cget("text")).strip()))
+            self.assertEqual(win._scenario_undo_btn.cget("state"), "normal")
+            self.assertEqual(win._restart_warn_banner.winfo_manager(), "pack")
+
+            win._live_threshold_var.set("120")
+            win._live_samples = [40.0, 180.0]
+            win._update_live_stats()
+            self.assertIn("⚠", str(win._live_stats_lbl.cget("text")))
+            win._on_copy_ping_report()
+            self.assertTrue(bool(win._ping_status_var.get().strip()))
         finally:
             win.destroy()
 
@@ -1132,6 +1164,192 @@ class TestAmneziaWatcher(unittest.TestCase):
                 self.assertEqual(a_apps, [])
                 self.assertIn("customvpn.exe", a_exes)
                 self.assertIn("mycustomkw", a_kws)
+
+    def test_detect_streaming_app_running(self) -> None:
+        apps = [
+            RunningApp(10, "chrome.exe", r"C:\Chrome\chrome.exe", "Browser"),
+            RunningApp(20, "obs64.exe", r"C:\OBS\obs64.exe", "OBS Studio"),
+        ]
+        self.assertEqual(detect_streaming_app_running(apps), "obs64.exe")
+        self.assertIsNone(
+            detect_streaming_app_running(
+                [RunningApp(10, "chrome.exe", r"C:\Chrome\chrome.exe", "Browser")]
+            )
+        )
+
+    def test_undo_last_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            self.assertIsNone(get_latest_backup(bdir))
+            with self.assertRaises(FileNotFoundError):
+                undo_last_backup(bdir, restart_amnezia=False)
+
+            bdir.mkdir(parents=True)
+            old_b = bdir / "except_apps_20260101_100000.json"
+            new_b = bdir / "except_apps_20260102_100000.json"
+            old_b.write_text(
+                json.dumps([{"appName": "old.exe", "appPath": "C:/Games/old.exe", "packageName": ""}]),
+                encoding="utf-8",
+            )
+            new_b.write_text(
+                json.dumps([{"appName": "new.exe", "appPath": "C:/Games/new.exe", "packageName": ""}]),
+                encoding="utf-8",
+            )
+            os.utime(old_b, (1000.0, 1000.0))
+            os.utime(new_b, (2000.0, 2000.0))
+            self.assertEqual(get_latest_backup(bdir), new_b)
+
+            written: list[list[dict]] = []
+            with (
+                mock.patch("amnezia_registry.read_except_apps", return_value=[]),
+                mock.patch("amnezia_registry._stop_amnezia_ui", return_value=False),
+                mock.patch(
+                    "amnezia_registry._write_except_apps_to_registry",
+                    side_effect=lambda apps: written.append(apps),
+                ),
+            ):
+                cnt, fname = undo_last_backup(bdir, restart_amnezia=False)
+            self.assertEqual(cnt, 1)
+            self.assertEqual(fname, "except_apps_20260102_100000.json")
+            self.assertEqual(written[0][0]["appName"], "new.exe")
+
+    def test_inspect_running_apps_routes_and_noise_cleanup(self) -> None:
+        apps = [
+            RunningApp(1, "cs2.exe", r"D:\Steam\steamapps\common\CS2\cs2.exe", "CS2"),
+            RunningApp(2, "chrome.exe", r"C:\Google\Chrome\chrome.exe", "Chrome"),
+            RunningApp(3, "notepad.exe", r"C:\Windows\notepad.exe", "Notepad"),
+        ]
+        except_apps = [{"appName": "cs2.exe", "appPath": "D:/Steam/steamapps/common/CS2/cs2.exe", "packageName": ""}]
+        statuses = inspect_running_apps_routes(
+            apps,
+            except_apps,
+            protected_names={"chrome.exe"},
+            protected_substrings=["\\google\\chrome\\"],
+            protected_keywords=[],
+        )
+        self.assertEqual([(s.route, s.reason) for s in statuses], [
+            ("direct", "except_apps"),
+            ("vpn", "protected_rule"),
+            ("vpn", "default_vpn"),
+        ])
+
+        noisy = find_noisy_except_apps(
+            [
+                {"appName": "cs2.exe", "appPath": r"D:\Games\CS2\cs2.exe", "packageName": ""},
+                {"appName": "CrashReporter.exe", "appPath": r"D:\Games\CS2\CrashReporter.exe", "packageName": ""},
+                {"appName": "unins000.exe", "appPath": r"D:\Games\CS2\unins000.exe", "packageName": ""},
+                {"appName": "cefsubprocess.exe", "appPath": r"D:\Games\CS2\cefsubprocess.exe", "packageName": ""},
+            ],
+            re.compile(DEFAULT_NOISE_REGEX),
+        )
+        self.assertEqual([n for n, _ in noisy], ["cefsubprocess.exe", "CrashReporter.exe", "unins000.exe"])
+
+    def test_format_ping_report(self) -> None:
+        srv = PingServer("DE Gaming", "1.1.1.1", 443)
+        res = PingResult(srv, avg_ms=42.5, min_ms=39.0, loss_pct=0, method="TCP", jitter_ms=2.1)
+        probe = CurrentVpnProbe("12:00:00", "Germany", "185.199.108.1", 40.0, {"Cloudflare": 40.0}, 1.5)
+
+        cur_txt = format_ping_report(
+            "cur", history=[probe], servers=[srv], results={(srv.host, srv.port): res},
+            live_target="Cloudflare (1.1.1.1:443)", live_samples=[40.0], lang="ru",
+        )
+        srv_txt = format_ping_report(
+            "srv", history=[probe], servers=[srv], results={(srv.host, srv.port): res},
+            live_target="Cloudflare (1.1.1.1:443)", live_samples=[40.0], lang="en",
+        )
+        live_txt = format_ping_report(
+            "live", history=[probe], servers=[srv], results={(srv.host, srv.port): res},
+            live_target="Cloudflare (1.1.1.1:443)", live_samples=[35.0, None, 45.0], lang="en",
+        )
+        self.assertIn("185.199.108.1", cur_txt)
+        self.assertIn("DE Gaming", srv_txt)
+        self.assertIn("loss=0%", srv_txt)
+        self.assertIn("Samples=3", live_txt)
+        self.assertIn("loss=33%", live_txt)
+
+    def test_scenario_diff_tray_icon_and_tooltip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            games_dir = Path(tmp) / "Games"
+            (games_dir / "Game1").mkdir(parents=True)
+            (games_dir / "Game1" / "MyGame.exe").write_bytes(b"MZ")
+            cfg = {
+                "noise_regex": DEFAULT_NOISE_REGEX,
+                "max_depth": 4,
+                "protected_exe_names": [],
+                "protected_keywords": [],
+                "protected_path_substrings": [],
+            }
+            existing = [
+                {"appName": "OldApp.exe", "appPath": "D:/Apps/OldApp.exe", "packageName": ""},
+                {"appName": "MyGame.exe", "appPath": str(games_dir / "Game1" / "MyGame.exe").replace("\\", "/"), "packageName": ""},
+            ]
+            with mock.patch("app_entry.SYSTEM_PROTECTED_SUBSTRINGS", {"\\amneziavpn\\", "\\windows\\"}):
+                diff = preview_scenario_diff(
+                    "gaming", cfg, existing, "ru", extra_game_dirs=[str(games_dir)], extra_app_search_dirs=[]
+                )
+            self.assertIsInstance(diff, ScenarioDiff)
+            assert diff is not None
+            self.assertEqual(diff.added_bypass, [])
+            self.assertEqual(len(diff.removed_bypass), 1)
+            self.assertEqual(diff.total_bypass, 1)
+            self.assertGreater(diff.vpn_rules_count, 5)
+
+        base = Image.new("RGBA", (64, 64), (20, 20, 20, 255))
+        for kind in ("connected", "no_tunnel", "stopped", "pending"):
+            badged = build_tray_status_image(base, kind)
+            self.assertEqual(badged.size, (64, 64))
+            self.assertNotEqual(badged.getpixel((56, 56)), base.getpixel((56, 56)))
+
+        tip = format_tray_tooltip(
+            "ru",
+            AmneziaStatus(True, True, True, "AmneziaWG"),
+            "Очень длинное название пользовательского профиля сценария маршрутизации " * 2,
+            207,
+            pending_count=3,
+            pending_restart=True,
+        )
+        self.assertLessEqual(len(tip), 120)
+        tip_short = format_tray_tooltip(
+            "en", AmneziaStatus(True, True, True, "AmneziaWG"), "Gaming", 42
+        )
+        self.assertIn("AmneziaWG", tip_short)
+        self.assertIn("Gaming", tip_short)
+
+        sc_menu = build_scenarios_submenu(
+            lambda: ["Gaming", "Work"],
+            lambda _n: None,
+            get_active_name=lambda: "Gaming",
+        )
+        sc_items = list(sc_menu.items)
+        self.assertTrue(sc_items[0].checked)
+        self.assertFalse(sc_items[1].checked)
+
+    def test_classify_vpn_adapters_distinguishes_foreign_vpn(self) -> None:
+        happ = [("happ-xray", "Wintun Userspace Tunnel", 53)]
+        self.assertEqual(
+            classify_vpn_adapters(happ, ui_running=False, service_running=True),
+            (None, "happ-xray"),
+        )
+        self.assertEqual(
+            classify_vpn_adapters(happ, ui_running=True, service_running=True),
+            (None, "happ-xray"),
+        )
+
+        amnezia = [("AmneziaWG", "AmneziaWG Tunnel", 53)]
+        self.assertEqual(
+            classify_vpn_adapters(amnezia, ui_running=True, service_running=True),
+            ("AmneziaWG", None),
+        )
+
+        generic = [("wintun0", "Wintun Userspace Tunnel", 53)]
+        self.assertEqual(
+            classify_vpn_adapters(generic, ui_running=False, service_running=True),
+            (None, "wintun0"),
+        )
+        self.assertEqual(
+            classify_vpn_adapters(generic, ui_running=True, service_running=True),
+            ("wintun0", None),
+        )
 
 
 if __name__ == "__main__":
