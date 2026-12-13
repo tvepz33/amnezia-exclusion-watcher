@@ -44,10 +44,12 @@ from themes import (
     ThemePalette,
     get_theme,
 )
+from update_security import is_trusted_github_url
 from win_utils import (
     APP_VERSION,
     BUILTIN_SCENARIO_KEYS,
     BUILTIN_SCENARIOS,
+    GITHUB_REPO,
     ActivityEvent,
     AmneziaStatus,
     NetworkDiagnostics,
@@ -219,6 +221,7 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
         )
         self._dnd_var = tk.BooleanVar(value=bool(snap.get("dnd_fullscreen", True)))
         self._check_updates_var = tk.BooleanVar(value=bool(snap.get("check_updates", True)))
+        self._geo_ip_var = tk.BooleanVar(value=bool(snap.get("geo_ip_enabled", True)))
         self._reactive_watch_var = tk.BooleanVar(value=bool(snap.get("reactive_watch", True)))
         self._vpn_drop_var = tk.BooleanVar(value=bool(snap.get("notify_vpn_drop", True)))
         self._hotkey_var = tk.BooleanVar(value=bool(snap.get("global_hotkey_enabled", False)))
@@ -530,7 +533,9 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
             parent=self.root,
         )
         if ok:
-            webbrowser.open(info.release_url or info.download_url)
+            target_url = info.release_url or info.download_url
+            if is_trusted_github_url(target_url, required_repo=GITHUB_REPO):
+                webbrowser.open(target_url)
 
 
     def _load_snapshot_into_widgets(self, snap: dict[str, Any]) -> None:
@@ -593,6 +598,7 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
         self._restart_auto_remove_var.set(bool(snap.get("restart_on_auto_remove", False)))
         self._dnd_var.set(bool(snap.get("dnd_fullscreen", True)))
         self._check_updates_var.set(bool(snap.get("check_updates", True)))
+        self._geo_ip_var.set(bool(snap.get("geo_ip_enabled", True)))
         self._reactive_watch_var.set(bool(snap.get("reactive_watch", True)))
         self._vpn_drop_var.set(bool(snap.get("notify_vpn_drop", True)))
         self._hotkey_var.set(bool(snap.get("global_hotkey_enabled", False)))
@@ -893,6 +899,7 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
             self._settings_auto_streaming_sw,
             self._settings_defer_restart_sw,
             self._settings_check_updates_sw,
+            self._settings_geo_ip_sw,
         ):
             sw.configure(
                 progress_color=pal.accent, button_color=pal.text_primary, text_color=pal.text_primary
@@ -1100,6 +1107,7 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
         self._settings_auto_streaming_sw.configure(text=t("settings_auto_streaming_cb", self.lang))
         self._settings_defer_restart_sw.configure(text=t("settings_defer_restart_cb", self.lang))
         self._settings_check_updates_sw.configure(text=t("settings_check_updates_cb", self.lang))
+        self._settings_geo_ip_sw.configure(text=t("settings_geo_ip_cb", self.lang))
         self._settings_lang_lbl.configure(text=t("settings_lang_lbl", self.lang))
         self._settings_theme_lbl.configure(text=t("settings_theme_lbl", self.lang))
         self._settings_save_btn.configure(text=t("settings_btn_save", self.lang))

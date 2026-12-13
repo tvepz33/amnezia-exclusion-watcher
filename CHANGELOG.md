@@ -2,6 +2,15 @@
 
 All notable changes to **AmneziaVPN Exclusion Watcher** are documented in this file.
 
+## [v1.7.1] — 2026-12-13
+### Security
+- **Ed25519 Cryptographic Update Verification (`update_security.py`, `scripts/release_sign.py`):** implemented pure-Python RFC 8032 Ed25519 signature verification with an embedded public key, trusted GitHub HTTPS domain & redirect enforcement, strict TLS >= 1.2, 1–150 MB size limits, full PE (`MZ` + `PE\0\0`) validation, interrupted download detection, anti-downgrade check, and automatic `.sig` generation in CI releases.
+- **CMD-Free Self-Updater with Automatic Rollback:** replaced `%TEMP%\amnezia_self_update.cmd` with a direct `--apply-update` helper process (no `cmd.exe`, no shell interpolation), Win32 `WaitForSingleObject` timeout, SHA-256 re-verification, symlink/reparse-point blocking, and automatic `.bak` rollback on failure.
+- **Strict JSON Profile Validation:** enforced 2 MB file size limits, strict type/range checks (`poll_interval_seconds` 60–86400), Path Traversal/UNC blocking, SSRF host filtering in `ping_servers`, and guaranteed preservation of AmneziaVPN system protection rules.
+- **GeoIP Privacy Controls:** added `geo_ip_enabled` toggle in Settings and explicit user notice when external IP is queried via `ipwho.is` / `ipapi.co`; disabling it skips all third-party GeoIP requests while keeping VPN ping and split-tunnel diagnostics working.
+- **Windows Defense-in-Depth (`security_hardening.py`):** added DLL Search-Order Hijacking protection (`SetDllDirectoryW("")`, `LOAD_LIBRARY_SEARCH_SYSTEM32`), native Win32 NTFS ACL hardening on `%LOCALAPPDATA%\AmneziaExclusionWatcher`, ReDoS protection for `noise_regex`, strict `AmneziaVPN.exe` filename/reparse-point verification, environment-variable passing for `.lnk` shortcut resolution, full System32 paths for `tasklist`/`taskkill`, and atomic JSON writes.
+- **CI/CD Supply-Chain Hardening (`.github/workflows/build.yml`):** pinned all GitHub Actions to 40-char commit SHAs, enforced least-privilege permissions (`contents: read` globally, `contents: write` only on tag releases), added SHA-256 locked dependencies (`requirements-lock.txt`), `pip-audit`, `bandit`, and automated Ed25519 release signing.
+
 ## [v1.7.0] — 2026-12-13
 ### Added
 - **Active Scenario Persistence & Auto-Switch:** tracks `active_scenario` in `config.json`, highlights active scenarios with a Home badge and tray radio checkmarks, and optionally auto-switches to **🎬 Streaming** when `obs64.exe` / Streamlabs / XSplit starts (`auto_switch_streaming`), restoring the previous profile when it exits.

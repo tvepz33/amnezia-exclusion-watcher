@@ -705,9 +705,10 @@ class PingTabMixin:
     def _run_current_probe(self) -> None:
         self._ping_cur_btn.configure(state="disabled")
         self._ping_status_var.set(t("ping_status_testing_current", self.lang))
+        allow_geo = bool(self._geo_ip_var.get())
 
         def _worker() -> None:
-            probe = probe_current_vpn(count=4)
+            probe = probe_current_vpn(count=4, allow_geo_lookup=allow_geo)
 
             def _apply() -> None:
                 if not self._alive:

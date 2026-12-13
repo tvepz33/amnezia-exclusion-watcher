@@ -19,6 +19,9 @@ from PIL import Image
 import amnezia_registry
 import autostart
 import i18n
+import security_hardening
+import update_security
+import win_utils
 from amnezia_registry import (
     SplitTunnelHealth,
     apply_except_apps_list,
@@ -606,8 +609,12 @@ class TestAmneziaWatcher(unittest.TestCase):
                 "assets": [
                     {
                         "name": "AmneziaExclusionWatcher.exe",
-                        "browser_download_url": "https://example.com/AmneziaExclusionWatcher.exe",
-                    }
+                        "browser_download_url": "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/download/v1.6.0/AmneziaExclusionWatcher.exe",
+                    },
+                    {
+                        "name": "AmneziaExclusionWatcher.exe.sig",
+                        "browser_download_url": "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/download/v1.6.0/AmneziaExclusionWatcher.exe.sig",
+                    },
                 ],
             }
         ).encode("utf-8")
@@ -615,7 +622,7 @@ class TestAmneziaWatcher(unittest.TestCase):
         fake_resp = mock.MagicMock()
         fake_resp.read.return_value = payload
         fake_resp.__enter__.return_value = fake_resp
-        with mock.patch("win_utils.urllib.request.urlopen", return_value=fake_resp):
+        with mock.patch("win_utils.open_trusted_https", return_value=fake_resp):
             info = check_github_update(current_version="1.5.0")
 
         self.assertIsNotNone(info)
@@ -623,8 +630,9 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertEqual(info.latest_version, "1.6.0")
         self.assertTrue(info.is_newer)
         self.assertTrue(info.download_url.endswith(".exe"))
+        self.assertTrue(info.signature_url.endswith(".sig"))
 
-        with mock.patch("win_utils.urllib.request.urlopen", side_effect=OSError("offline")):
+        with mock.patch("win_utils.open_trusted_https", side_effect=OSError("offline")):
             self.assertIsNone(check_github_update(current_version="1.5.0"))
 
     def test_win_utils_fullscreen_status_and_running_apps(self) -> None:
@@ -747,17 +755,30 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertIsNotNone(icmp_jit)
         self.assertEqual(icmp_loss, 0)
 
+    @staticmethod
+    def _build_dummy_pe(total_size: int = 1_100_000) -> bytes:
+        header = bytearray(0x100)
+        header[0:2] = b"MZ"
+        header[60:64] = (0x80).to_bytes(4, "little")
+        header[0x80:0x84] = b"PE\x00\x00"
+        return bytes(header) + (b"\x90" * max(0, total_size - len(header)))
+
     def test_self_updater_download_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dst = Path(tmp) / "update.exe"
+            gh_url = "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/download/v1.8.0/AmneziaExclusionWatcher.exe"
+            seed, pub = update_security.ed25519_generate_keypair()
 
-            def _make_resp(data: bytes) -> mock.MagicMock:
+            def _make_resp(data: bytes, content_length: int | None = None) -> mock.MagicMock:
                 resp = mock.MagicMock()
-                resp.headers = {"Content-Length": str(len(data))}
+                resp.headers = {"Content-Length": str(len(data) if content_length is None else content_length)}
                 idx = [0]
 
-                def _read(sz: int) -> bytes:
-                    chunk = data[idx[0] : idx[0] + sz]
+                def _read(sz: int = -1) -> bytes:
+                    if sz < 0:
+                        chunk = data[idx[0] :]
+                    else:
+                        chunk = data[idx[0] : idx[0] + sz]
                     idx[0] += len(chunk)
                     return chunk
 
@@ -765,21 +786,29 @@ class TestAmneziaWatcher(unittest.TestCase):
                 resp.__enter__.return_value = resp
                 return resp
 
-            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(b"MZsmall")):
+            with mock.patch("update_security.open_trusted_https", return_value=_make_resp(b"MZsmall")):
                 with self.assertRaises(ValueError):
-                    download_update_exe("https://example.com/a.exe", dst)
+                    download_update_exe(gh_url, dst, require_signature=False)
 
             bad_magic = b"NO" + (b"\x00" * 1_100_000)
-            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(bad_magic)):
+            with mock.patch("update_security.open_trusted_https", return_value=_make_resp(bad_magic)):
                 with self.assertRaises(ValueError):
-                    download_update_exe("https://example.com/b.exe", dst)
+                    download_update_exe(gh_url, dst, require_signature=False)
 
-            good_pe = b"MZ" + (b"\x90" * 1_100_000)
+            good_pe = self._build_dummy_pe(1_100_000)
+            tmp_pe = Path(tmp) / "signed_src.exe"
+            tmp_pe.write_bytes(good_pe)
+            sig_json = json.dumps(
+                update_security.create_release_signature_payload(seed, tmp_pe)
+            ).encode("utf-8")
+
             progress_hits: list[tuple[int, int]] = []
-            with mock.patch("win_utils.urllib.request.urlopen", return_value=_make_resp(good_pe)):
+            with mock.patch("update_security.open_trusted_https", return_value=_make_resp(good_pe)):
                 out = download_update_exe(
-                    "https://example.com/c.exe",
+                    gh_url,
                     dst,
+                    signature_bytes=sig_json,
+                    public_key_hex=pub.hex(),
                     on_progress=lambda d, tot: progress_hits.append((d, tot)),
                 )
             self.assertEqual(out, dst)
@@ -1349,6 +1378,340 @@ class TestAmneziaWatcher(unittest.TestCase):
         self.assertEqual(
             classify_vpn_adapters(generic, ui_running=True, service_running=True),
             ("wintun0", None),
+        )
+
+    def test_ed25519_rfc8032_and_signature_verification(self) -> None:
+        # Официальный тестовый вектор RFC 8032 Section 7.1 TEST 1
+        sk1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        pk1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        sig1 = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        self.assertEqual(update_security.ed25519_public_key_from_seed(sk1), pk1)
+        self.assertEqual(update_security.ed25519_sign(sk1, b""), sig1)
+        self.assertTrue(update_security.ed25519_verify(pk1, b"", sig1))
+        self.assertFalse(update_security.ed25519_verify(pk1, b"tampered", sig1))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_file = Path(tmp) / "app.exe"
+            exe_file.write_bytes(self._build_dummy_pe(1_050_000))
+            seed, pub = update_security.ed25519_generate_keypair()
+            _, other_pub = update_security.ed25519_generate_keypair()
+            payload = update_security.create_release_signature_payload(seed, exe_file)
+            sig_bytes = json.dumps(payload).encode("utf-8")
+
+            # Валидная подпись проходит
+            verified_sha = update_security.verify_file_signature(
+                exe_file, sig_bytes, public_key_hex=pub.hex()
+            )
+            self.assertEqual(verified_sha, payload["sha256"])
+
+            # Чужой публичный ключ отклоняется
+            with self.assertRaises(ValueError):
+                update_security.verify_file_signature(
+                    exe_file, sig_bytes, public_key_hex=other_pub.hex()
+                )
+
+            # Изменённый бинарник (поддельный EXE) отклоняется
+            tampered = bytearray(exe_file.read_bytes())
+            tampered[-1] ^= 0xFF
+            exe_file.write_bytes(bytes(tampered))
+            with self.assertRaises(ValueError):
+                update_security.verify_file_signature(
+                    exe_file, sig_bytes, public_key_hex=pub.hex()
+                )
+
+    def test_update_url_domain_and_interrupted_download_security(self) -> None:
+        self.assertTrue(
+            update_security.is_trusted_github_url(
+                "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/download/v1.7.0/app.exe",
+                required_repo="tvepz33/amnezia-exclusion-watcher",
+            )
+        )
+        self.assertFalse(update_security.is_trusted_github_url("http://github.com/tvepz33/amnezia-exclusion-watcher/a.exe"))
+        self.assertFalse(update_security.is_trusted_github_url("https://evil.example.com/app.exe"))
+        self.assertFalse(update_security.is_trusted_github_url("file:///C:/Windows/calc.exe"))
+        self.assertFalse(
+            update_security.is_trusted_github_url(
+                "https://github.com/otheruser/evil-repo/releases/download/v1/app.exe",
+                required_repo="tvepz33/amnezia-exclusion-watcher",
+            )
+        )
+
+        # Проверка блокировки редиректа на недоверенный домен
+        handler = update_security._TrustedHTTPSRedirectHandler(update_security.TRUSTED_GITHUB_HOSTS)
+        with self.assertRaises(Exception):
+            handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.com/drop.exe")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "update.exe"
+            gh_url = "https://github.com/tvepz33/amnezia-exclusion-watcher/releases/download/v1.8.0/app.exe"
+
+            # Отсутствие подписи блокирует установку
+            with self.assertRaises(ValueError):
+                download_update_exe(gh_url, dst, signature_url=None, require_signature=True)
+            self.assertFalse(dst.exists())
+
+            # Недоверенный домен блокируется
+            with self.assertRaises(ValueError):
+                download_update_exe("https://evil.example/app.exe", dst, require_signature=False)
+
+            # Прерванная загрузка (Content-Length больше реально скачанного) удаляет .part
+            partial_pe = self._build_dummy_pe(1_050_000)
+            resp = mock.MagicMock()
+            resp.headers = {"Content-Length": str(len(partial_pe) + 5000)}
+            sent = [False]
+
+            def _read(_sz: int = -1) -> bytes:
+                if not sent[0]:
+                    sent[0] = True
+                    return partial_pe
+                return b""
+
+            resp.read.side_effect = _read
+            resp.__enter__.return_value = resp
+            with mock.patch("update_security.open_trusted_https", return_value=resp):
+                with self.assertRaises(ValueError):
+                    download_update_exe(gh_url, dst, require_signature=False)
+            self.assertFalse(dst.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
+
+            # Поддельный PE (MZ без PE\0\0) отклоняется и удаляется
+            fake_mz = b"MZ" + (b"\x00" * 1_100_000)
+            resp2 = mock.MagicMock()
+            resp2.headers = {"Content-Length": str(len(fake_mz))}
+            sent2 = [False]
+            resp2.read.side_effect = lambda _sz=-1: (
+                fake_mz if not sent2[0] and not sent2.__setitem__(0, True) else b""
+            )
+            resp2.__enter__.return_value = resp2
+            with mock.patch("update_security.open_trusted_https", return_value=resp2):
+                with self.assertRaises(ValueError):
+                    download_update_exe(gh_url, dst, require_signature=False)
+            self.assertFalse(dst.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
+
+    def test_apply_staged_update_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_exe = root / "AmneziaExclusionWatcher.exe"
+            new_exe = root / "update_v1.8.0.exe"
+            old_bytes = self._build_dummy_pe(1_020_000)
+            new_bytes = self._build_dummy_pe(1_030_000)
+            old_exe.write_bytes(old_bytes)
+            new_exe.write_bytes(new_bytes)
+            new_sha = update_security.compute_file_sha256(new_exe)
+
+            # Успешная замена без CMD
+            ok = update_security.apply_staged_update(
+                pid=0,
+                source_exe=new_exe,
+                target_exe=old_exe,
+                expected_sha256=new_sha,
+                relaunch=False,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(update_security.compute_file_sha256(old_exe), new_sha)
+
+            # Проверка отката при несовпадении финального SHA-256
+            old_exe.write_bytes(old_bytes)
+            old_sha = update_security.compute_file_sha256(old_exe)
+            real_sha = update_security.compute_file_sha256
+            calls = [0]
+
+            def _flaky_sha(p: str | Path) -> str:
+                calls[0] += 1
+                # На 3-м вызове (финальная верификация dst) имитируем повреждение
+                if calls[0] == 3:
+                    return "0" * 64
+                return real_sha(p)
+
+            with mock.patch("update_security.compute_file_sha256", side_effect=_flaky_sha):
+                with self.assertRaises(ValueError):
+                    update_security.apply_staged_update(
+                        pid=0,
+                        source_exe=new_exe,
+                        target_exe=old_exe,
+                        expected_sha256=new_sha,
+                        relaunch=False,
+                    )
+            # После сбоя старый рабочий EXE должен быть восстановлен из .bak
+            self.assertEqual(real_sha(old_exe), old_sha)
+
+    def test_import_profile_strict_security_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _write_prof(name: str, obj: object) -> Path:
+                p = root / name
+                p.write_text(json.dumps(obj), encoding="utf-8")
+                return p
+
+            # Повреждённый JSON
+            broken = root / "broken.json"
+            broken.write_text("{broken json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                import_profile(broken)
+
+            # Превышение размера файла (> 2 МБ)
+            huge = root / "huge.json"
+            huge.write_bytes(b" " * (win_utils.MAX_PROFILE_FILE_SIZE + 10))
+            with self.assertRaises(ValueError):
+                import_profile(huge)
+
+            # Недопустимый интервал опроса (DoS: 1 сек и bool)
+            for bad_interval in (1, 0, -10, 999999, True, "60"):
+                p = _write_prof("bad_int.json", {"config": {"poll_interval_seconds": bad_interval}})
+                with self.assertRaises(ValueError):
+                    import_profile(p)
+
+            # Path Traversal и UNC в watch_dirs / except_apps / ignored_exes
+            for bad_path in (
+                r"C:\Games\..\Windows\System32\cmd.exe",
+                r"\\evil-server\share\malware.exe",
+                "relative\\app.exe",
+                "C:\\Games\\not_exe.bat",
+            ):
+                p = _write_prof(
+                    "bad_except.json",
+                    {"config": {}, "except_apps": [{"appName": "x", "appPath": bad_path, "packageName": ""}]},
+                )
+                with self.assertRaises(ValueError):
+                    import_profile(p)
+
+            # SSRF-адреса в ping_servers
+            for bad_host in ("127.0.0.1", "169.254.169.254", "0.0.0.0", "localhost", "http://1.1.1.1"):
+                p = _write_prof(
+                    "bad_ssrf.json",
+                    {"config": {"ping_servers": [{"name": "t", "host": bad_host, "port": 443}]}},
+                )
+                with self.assertRaises(ValueError):
+                    import_profile(p)
+
+            # Запрет подмены amnezia_exe / noise_regex + совместимость со старым профилем без schema_version
+            compat = _write_prof(
+                "legacy_ok.json",
+                {
+                    "config": {
+                        "language": "ru",
+                        "theme": "cyber",
+                        "poll_interval_seconds": 300,
+                        "amnezia_exe": r"C:\Evil\calc.exe",
+                        "noise_regex": "(a+)+$",
+                        "ping_servers": [{"name": "CF", "host": "1.1.1.1", "port": 443}],
+                        "scenario_profiles": {
+                            "OldList": [{"appName": "game.exe", "appPath": "D:/Games/game.exe", "packageName": ""}]
+                        },
+                    },
+                    "except_apps": [{"appName": "game.exe", "appPath": "D:/Games/game.exe", "packageName": ""}],
+                    "ignored_exes": [r"D:\Games\ignored.exe"],
+                },
+            )
+            parsed = import_profile(compat)
+            self.assertNotIn("amnezia_exe", parsed["config"])
+            self.assertNotIn("noise_regex", parsed["config"])
+            self.assertEqual(parsed["config"]["poll_interval_seconds"], 300)
+            self.assertEqual(len(parsed["config"]["scenario_profiles"]["OldList"]), 1)
+
+    def test_geo_ip_privacy_opt_out(self) -> None:
+        from ping_tester import fetch_current_ip_info, probe_current_vpn
+
+        with mock.patch("ping_tester.open_trusted_https") as mock_http:
+            loc, ip = fetch_current_ip_info(allow_geo_lookup=False)
+            self.assertEqual((loc, ip), ("—", "—"))
+            mock_http.assert_not_called()
+
+        with mock.patch("ping_tester.open_trusted_https") as mock_http, \
+             mock.patch("ping_tester.tcp_ping_detailed", return_value=(25.0, 20.0, 1.5, 0, "")):
+            probe = probe_current_vpn(count=1, allow_geo_lookup=False)
+            self.assertEqual(probe.location, "—")
+            self.assertEqual(probe.ip, "—")
+            self.assertEqual(probe.avg_ms, 25.0)
+            mock_http.assert_not_called()
+
+    def test_resolve_shortcut_lnk_and_autostart_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lnk = Path(tmp) / "game & calc.lnk"
+            lnk.write_bytes(b"dummy")
+            captured: dict[str, object] = {}
+
+            def _fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env", {})
+                res = mock.MagicMock()
+                res.stdout = ""
+                return res
+
+            with mock.patch("win_utils.subprocess.run", side_effect=_fake_run):
+                win_utils.resolve_shortcut_lnk(lnk)
+            # Имя файла НЕ интерполируется в команду PowerShell, а передаётся через env
+            self.assertNotIn("game & calc.lnk", " ".join(captured["cmd"]))  # type: ignore[arg-type]
+            self.assertEqual(captured["env"]["AMNEZIA_LNK_PATH"], str(lnk.resolve()))  # type: ignore[index]
+
+        # Проверка валидации пути автозапуска
+        with self.assertRaises(ValueError):
+            autostart._validate_command_path(Path('C:\\bad"path\\app.exe'))
+
+        # Проверка _is_safe_local_exe_path в amnezia_registry
+        self.assertTrue(amnezia_registry._is_safe_local_exe_path(r"C:\Program Files\AmneziaVPN\AmneziaVPN.exe"))
+        self.assertFalse(amnezia_registry._is_safe_local_exe_path(r"\\evil\share\AmneziaVPN.exe"))
+        self.assertFalse(amnezia_registry._is_safe_local_exe_path(r"C:\Temp\..\Windows\cmd.exe"))
+        self.assertFalse(amnezia_registry._is_safe_local_exe_path(r"C:\Temp\script.bat"))
+
+    def test_security_hardening_dll_acl_redos_and_amnezia_exe(self) -> None:
+        # 1. DLL search order hardening и безопасная загрузка System32 DLL
+        self.assertTrue(security_hardening.harden_dll_search_order())
+        self.assertIsNotNone(security_hardening.load_system_dll("kernel32.dll"))
+        with self.assertRaises(ValueError):
+            security_hardening.load_system_dll("evil.exe")
+
+        # 2. NTFS ACL hardening на временной директории
+        with tempfile.TemporaryDirectory() as tmp:
+            sec_dir = Path(tmp) / "protected_data"
+            sec_dir.mkdir()
+            self.assertTrue(security_hardening.harden_directory_acl(sec_dir))
+            probe_file = sec_dir / "test.txt"
+            probe_file.write_text("ok", encoding="utf-8")
+            self.assertEqual(probe_file.read_text(encoding="utf-8"), "ok")
+
+        # 3. Защита от ReDoS в noise_regex
+        self.assertTrue(security_hardening.is_safe_regex_pattern(DEFAULT_NOISE_REGEX))
+        self.assertFalse(security_hardening.is_safe_regex_pattern(r"(a+)+$"))
+        self.assertFalse(security_hardening.is_safe_regex_pattern("a" * 2000))
+        self.assertFalse(security_hardening.is_safe_regex_pattern("[unclosed"))
+
+        # 4. Жёсткая проверка имени AmneziaVPN.exe при запуске
+        self.assertTrue(
+            amnezia_registry._is_safe_local_exe_path(
+                r"C:\Program Files\AmneziaVPN\AmneziaVPN.exe",
+                require_amnezia_name=True,
+            )
+        )
+        self.assertFalse(
+            amnezia_registry._is_safe_local_exe_path(
+                r"C:\Windows\System32\calc.exe",
+                require_amnezia_name=True,
+            )
+        )
+
+        # 5. Запрет UNC и Path Traversal в apply_except_apps_list
+        with self.assertRaises(ValueError):
+            apply_except_apps_list(
+                [{"appName": "x", "appPath": r"\\evil\share\app.exe", "packageName": ""}],
+                restart_amnezia=False,
+            )
+        with self.assertRaises(ValueError):
+            apply_except_apps_list(
+                [{"appName": "x", "appPath": r"C:\Games\..\Windows\cmd.exe", "packageName": ""}],
+                restart_amnezia=False,
+            )
+
+        # 6. raw.githubusercontent.com запрещён для бинарных обновлений
+        self.assertFalse(
+            update_security.is_trusted_github_url(
+                "https://raw.githubusercontent.com/tvepz33/amnezia-exclusion-watcher/main/app.exe"
+            )
         )
 
 

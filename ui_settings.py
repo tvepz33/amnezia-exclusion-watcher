@@ -216,7 +216,17 @@ class SettingsTabMixin:
             button_color=pal.text_primary,
             text_color=pal.text_primary,
         )
-        self._settings_check_updates_sw.pack(anchor="w", padx=16, pady=(0, 10))
+        self._settings_check_updates_sw.pack(anchor="w", padx=16, pady=(0, 8))
+
+        self._settings_geo_ip_sw = ctk.CTkSwitch(
+            self._settings_card,
+            text="",
+            variable=self._geo_ip_var,
+            progress_color=pal.accent,
+            button_color=pal.text_primary,
+            text_color=pal.text_primary,
+        )
+        self._settings_geo_ip_sw.pack(anchor="w", padx=16, pady=(0, 10))
 
         lang_row = ctk.CTkFrame(self._settings_card, fg_color="transparent")
         lang_row.pack(fill="x", padx=16, pady=(0, 8))
@@ -654,6 +664,7 @@ class SettingsTabMixin:
             bool(self._hotkey_var.get()),
             bool(self._auto_streaming_var.get()),
             bool(self._defer_restart_var.get()),
+            bool(self._geo_ip_var.get()),
         )
         if show_feedback:
             self._settings_status_lbl.configure(text=t("settings_saved_msg", self.lang))

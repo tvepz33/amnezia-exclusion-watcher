@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import json
 import os
 import re
@@ -17,7 +18,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "1.7.0"
+from update_security import (
+    MAX_API_RESPONSE_SIZE,
+    RELEASE_ED25519_PUBLIC_KEY_HEX,
+    download_and_verify_update,
+    is_trusted_github_url,
+    launch_self_update_helper,
+    open_trusted_https,
+)
+
+APP_VERSION = "1.7.1"
 GITHUB_REPO = "tvepz33/amnezia-exclusion-watcher"
 
 VPN_APP_PRESETS: dict[str, dict[str, list[str]]] = {
@@ -209,6 +219,7 @@ PROFILE_CONFIG_KEYS = (
     "restart_on_auto_remove",
     "dnd_fullscreen",
     "check_updates",
+    "geo_ip_enabled",
     "reactive_watch",
     "notify_vpn_drop",
     "global_hotkey_enabled",
@@ -221,6 +232,38 @@ PROFILE_CONFIG_KEYS = (
     "protected_keywords",
     "protected_path_substrings",
     "ping_servers",
+)
+
+PROFILE_BOOL_KEYS = frozenset(
+    {
+        "auto_remove_deleted",
+        "restart_on_auto_remove",
+        "dnd_fullscreen",
+        "check_updates",
+        "geo_ip_enabled",
+        "reactive_watch",
+        "notify_vpn_drop",
+        "global_hotkey_enabled",
+        "auto_switch_streaming",
+        "defer_amnezia_restart",
+    }
+)
+
+MAX_PROFILE_FILE_SIZE = 2 * 1024 * 1024  # 2 МБ
+MAX_WATCH_DIRS = 64
+MAX_PROTECTED_ITEMS = 500
+MAX_PING_SERVERS = 200
+MAX_SCENARIO_PROFILES = 50
+MAX_EXCEPT_APPS = 5000
+MAX_IGNORED_EXES = 5000
+MIN_POLL_INTERVAL_SECONDS = 60
+MAX_POLL_INTERVAL_SECONDS = 86400
+_SUPPORTED_PROFILE_LANGUAGES = frozenset({"ru", "en"})
+_SUPPORTED_PROFILE_THEMES = frozenset({"amnezia", "cyber", "fluent"})
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
 
 _SYSTEM_WINDOW_EXES = {
@@ -310,6 +353,7 @@ class UpdateInfo:
     release_url: str
     download_url: str
     notes: str
+    signature_url: str = ""
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -592,18 +636,18 @@ def check_github_update(
     repo: str = GITHUB_REPO,
     timeout_s: float = 5.0,
 ) -> UpdateInfo | None:
-    """Проверить последний релиз репозитория на GitHub Releases API."""
+    """Проверить последний релиз репозитория на GitHub Releases API с проверкой доменов."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"AmneziaExclusionWatcher/{current_version}",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"AmneziaExclusionWatcher/{current_version}",
+    }
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        with open_trusted_https(url, headers=headers, timeout_s=timeout_s) as resp:
+            raw = resp.read(MAX_API_RESPONSE_SIZE + 1)
+        if len(raw) > MAX_API_RESPONSE_SIZE:
+            return None
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
     except Exception:
         return None
 
@@ -611,20 +655,36 @@ def check_github_update(
         return None
     tag_name = str(data.get("tag_name", "")).strip()
     release_url = str(data.get("html_url", "")).strip()
-    if not tag_name or not release_url:
+    if not tag_name or not is_trusted_github_url(release_url, required_repo=repo):
         return None
 
-    download_url = release_url
+    download_url = ""
+    signature_url = ""
+    exe_asset_name = ""
     assets = data.get("assets", [])
     if isinstance(assets, list):
+        sig_by_name: dict[str, str] = {}
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
-            name = str(asset.get("name", "")).lower()
+            name = str(asset.get("name", "")).strip()
+            low = name.lower()
             dl = str(asset.get("browser_download_url", "")).strip()
-            if name.endswith(".exe") and dl:
+            if not dl or not is_trusted_github_url(dl, required_repo=repo):
+                continue
+            if low.endswith(".exe") and not download_url:
                 download_url = dl
-                break
+                exe_asset_name = low
+            elif low.endswith(".sig"):
+                sig_by_name[low] = dl
+
+        if exe_asset_name and f"{exe_asset_name}.sig" in sig_by_name:
+            signature_url = sig_by_name[f"{exe_asset_name}.sig"]
+        elif sig_by_name:
+            signature_url = next(iter(sig_by_name.values()))
+
+    if not download_url:
+        download_url = release_url
 
     latest_clean = tag_name.lstrip("vV")
     return UpdateInfo(
@@ -634,7 +694,133 @@ def check_github_update(
         release_url=release_url,
         download_url=download_url,
         notes=str(data.get("body", "")).strip(),
+        signature_url=signature_url,
     )
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_windows_abs_path(
+    raw: Any,
+    *,
+    field_name: str,
+    require_exe: bool = False,
+) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"Поле '{field_name}' должно содержать строковый путь")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 260 or _has_control_chars(cleaned):
+        raise ValueError(f"Некорректный путь в '{field_name}'")
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        raise ValueError(f"Сетевые UNC-пути запрещены в '{field_name}'")
+    if not _WIN_DRIVE_PATH_RE.match(cleaned):
+        raise ValueError(f"Путь в '{field_name}' должен быть абсолютным с буквой диска")
+    parts = re.split(r"[\\/]+", cleaned)
+    if ".." in parts:
+        raise ValueError(f"Обнаружен недопустимый переход '..' в '{field_name}'")
+    norm = os.path.normpath(cleaned).replace("/", "\\")
+    if require_exe and not norm.lower().endswith(".exe"):
+        raise ValueError(f"Ожидался путь к .exe файлу в '{field_name}'")
+    return norm
+
+
+def _validate_exe_name(raw: Any, *, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"Поле '{field_name}' должно содержать строковые имена .exe")
+    cleaned = raw.strip().lower()
+    if (
+        len(cleaned) < 5
+        or len(cleaned) > 128
+        or _has_control_chars(cleaned)
+        or "\\" in cleaned
+        or "/" in cleaned
+        or ".." in cleaned
+        or not cleaned.endswith(".exe")
+    ):
+        raise ValueError(f"Некорректное имя .exe в '{field_name}': {raw!r}")
+    return cleaned
+
+
+def _validate_ping_server_entry(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError("Элемент 'ping_servers' должен быть объектом")
+    raw_host = item.get("host")
+    if not isinstance(raw_host, str):
+        raise ValueError("В 'ping_servers' поле 'host' должно быть строкой")
+    host = raw_host.strip()
+    if not host or len(host) > 253 or _has_control_chars(host) or any(ch.isspace() for ch in host):
+        raise ValueError(f"Некорректный адрес сервера в 'ping_servers': {raw_host!r}")
+    if "://" in host or "/" in host or "\\" in host:
+        raise ValueError(f"Адрес сервера в 'ping_servers' не должен содержать схему/путь: {host!r}")
+
+    # Проверка IP или hostname + защита от SSRF на локальные/служебные адреса
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+        ):
+            raise ValueError(f"Запрещённый локальный/служебный IP в 'ping_servers': {host}")
+    except ValueError as exc:
+        if "Запрещённый" in str(exc):
+            raise
+        low_host = host.lower().rstrip(".")
+        if low_host in ("localhost", "ip6-localhost") or low_host.endswith((".localhost", ".local")):
+            raise ValueError(f"Запрещённый локальный хост в 'ping_servers': {host}")
+        if not _HOSTNAME_RE.match(low_host):
+            raise ValueError(f"Некорректное имя хоста в 'ping_servers': {host}")
+
+    raw_name = item.get("name", host)
+    if not isinstance(raw_name, str) or _has_control_chars(raw_name) or len(raw_name.strip()) > 100:
+        raise ValueError("Некорректное имя сервера в 'ping_servers'")
+    name = raw_name.strip() or host
+
+    out: dict[str, Any] = {"name": name, "host": host}
+    raw_port = item.get("port")
+    if raw_port is not None and raw_port != "":
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+            raise ValueError(f"Некорректный порт в 'ping_servers': {raw_port!r}")
+        out["port"] = raw_port
+    return out
+
+
+def _validate_except_app_entry(item: Any, *, field_name: str = "except_apps") -> dict[str, str]:
+    if not isinstance(item, dict):
+        raise ValueError(f"Элемент '{field_name}' должен быть объектом")
+    raw_path = item.get("appPath")
+    norm_path = _validate_windows_abs_path(raw_path, field_name=f"{field_name}.appPath", require_exe=True)
+    qt_path = norm_path.replace("\\", "/")
+
+    raw_name = item.get("appName", "")
+    if not isinstance(raw_name, str) or _has_control_chars(raw_name) or len(raw_name.strip()) > 128:
+        raise ValueError(f"Некорректное поле 'appName' в '{field_name}'")
+    app_name = raw_name.strip() or os.path.basename(norm_path)
+
+    raw_pkg = item.get("packageName", "")
+    if not isinstance(raw_pkg, str) or _has_control_chars(raw_pkg) or len(raw_pkg) > 200:
+        raise ValueError(f"Некорректное поле 'packageName' в '{field_name}'")
+
+    return {"appName": app_name, "appPath": qt_path, "packageName": raw_pkg}
+
+
+def _atomic_write_json(target: Path, payload: Any) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def export_profile(
@@ -643,7 +829,7 @@ def export_profile(
     except_apps: list[dict],
     ignored_exes: list[str],
 ) -> None:
-    """Экспортировать настройки, список обхода и игнорируемые приложения в JSON-профиль."""
+    """Атомарно экспортировать настройки, список обхода и игнорируемые приложения в JSON-профиль."""
     cfg_subset = {key: cfg[key] for key in PROFILE_CONFIG_KEYS if key in cfg}
     payload = {
         "schema_version": 1,
@@ -653,32 +839,191 @@ def export_profile(
         "except_apps": list(except_apps),
         "ignored_exes": list(ignored_exes),
     }
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json(Path(path), payload)
 
 
 def import_profile(path: str | Path) -> dict[str, Any]:
-    """Прочитать и проверить JSON-профиль настроек."""
+    """Прочитать и строго провалидировать JSON-профиль настроек (с защитой от DoS и инъекций)."""
     src = Path(path)
-    raw = json.loads(src.read_text(encoding="utf-8"))
+    if not src.is_file():
+        raise ValueError("Файл профиля не найден")
+    size = src.stat().st_size
+    if size == 0 or size > MAX_PROFILE_FILE_SIZE:
+        raise ValueError(
+            f"Размер файла профиля ({size} байт) превышает допустимый предел ({MAX_PROFILE_FILE_SIZE} байт)"
+        )
+
+    try:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Повреждённый JSON-файл профиля: {exc}") from exc
+
     if not isinstance(raw, dict) or not isinstance(raw.get("config"), dict):
         raise ValueError("Некорректный формат файла профиля: отсутствует секция 'config'")
 
+    schema_ver = raw.get("schema_version", 1)
+    if isinstance(schema_ver, bool) or not isinstance(schema_ver, int) or schema_ver < 1 or schema_ver > 1:
+        raise ValueError(f"Неподдерживаемая версия схемы профиля: {schema_ver!r}")
+
     cfg_in = raw["config"]
-    cfg_out = {key: cfg_in[key] for key in PROFILE_CONFIG_KEYS if key in cfg_in}
+    cfg_out: dict[str, Any] = {}
+
+    if "language" in cfg_in:
+        lang = cfg_in["language"]
+        if not isinstance(lang, str) or lang.strip().lower() not in _SUPPORTED_PROFILE_LANGUAGES:
+            raise ValueError(f"Недопустимое значение 'language': {lang!r}")
+        cfg_out["language"] = lang.strip().lower()
+
+    if "theme" in cfg_in:
+        theme = cfg_in["theme"]
+        if not isinstance(theme, str) or theme.strip().lower() not in _SUPPORTED_PROFILE_THEMES:
+            raise ValueError(f"Недопустимое значение 'theme': {theme!r}")
+        cfg_out["theme"] = theme.strip().lower()
+
+    if "poll_interval_seconds" in cfg_in:
+        interval = cfg_in["poll_interval_seconds"]
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, int)
+            or not (MIN_POLL_INTERVAL_SECONDS <= interval <= MAX_POLL_INTERVAL_SECONDS)
+        ):
+            raise ValueError(
+                f"Значение 'poll_interval_seconds' должно быть от {MIN_POLL_INTERVAL_SECONDS} "
+                f"до {MAX_POLL_INTERVAL_SECONDS}"
+            )
+        cfg_out["poll_interval_seconds"] = interval
+
+    for bkey in PROFILE_BOOL_KEYS:
+        if bkey in cfg_in:
+            bval = cfg_in[bkey]
+            if not isinstance(bval, bool):
+                raise ValueError(f"Параметр '{bkey}' должен иметь булево значение")
+            cfg_out[bkey] = bval
+
+    if "active_scenario" in cfg_in:
+        sc_val = cfg_in["active_scenario"]
+        if not isinstance(sc_val, str) or len(sc_val.strip()) > 128 or _has_control_chars(sc_val):
+            raise ValueError("Некорректное значение 'active_scenario'")
+        cfg_out["active_scenario"] = sc_val.strip()
+
+    if "watch_dirs" in cfg_in:
+        raw_dirs = cfg_in["watch_dirs"]
+        if not isinstance(raw_dirs, list) or len(raw_dirs) > MAX_WATCH_DIRS:
+            raise ValueError(f"Поле 'watch_dirs' должно быть списком до {MAX_WATCH_DIRS} каталогов")
+        cfg_out["watch_dirs"] = [
+            _validate_windows_abs_path(d, field_name="watch_dirs", require_exe=False)
+            for d in raw_dirs
+        ]
+
+    if "protected_exe_names" in cfg_in:
+        raw_exes = cfg_in["protected_exe_names"]
+        if not isinstance(raw_exes, list) or len(raw_exes) > MAX_PROTECTED_ITEMS:
+            raise ValueError(f"Поле 'protected_exe_names' должно быть списком до {MAX_PROTECTED_ITEMS} записей")
+        cfg_out["protected_exe_names"] = [
+            _validate_exe_name(e, field_name="protected_exe_names") for e in raw_exes
+        ]
+
+    if "protected_keywords" in cfg_in:
+        raw_kws = cfg_in["protected_keywords"]
+        if not isinstance(raw_kws, list) or len(raw_kws) > MAX_PROTECTED_ITEMS:
+            raise ValueError(f"Поле 'protected_keywords' должно быть списком до {MAX_PROTECTED_ITEMS} записей")
+        clean_kws: list[str] = []
+        for kw in raw_kws:
+            if not isinstance(kw, str) or _has_control_chars(kw) or not (2 <= len(kw.strip()) <= 100):
+                raise ValueError(f"Некорректное ключевое слово в 'protected_keywords': {kw!r}")
+            clean_kws.append(kw.strip().lower())
+        cfg_out["protected_keywords"] = clean_kws
+
+    if "protected_path_substrings" in cfg_in:
+        raw_subs = cfg_in["protected_path_substrings"]
+        if not isinstance(raw_subs, list) or len(raw_subs) > MAX_PROTECTED_ITEMS:
+            raise ValueError(
+                f"Поле 'protected_path_substrings' должно быть списком до {MAX_PROTECTED_ITEMS} записей"
+            )
+        clean_subs: list[str] = []
+        for sub in raw_subs:
+            if not isinstance(sub, str) or _has_control_chars(sub) or not (2 <= len(sub.strip()) <= 260):
+                raise ValueError(f"Некорректная подстрока пути в 'protected_path_substrings': {sub!r}")
+            clean_subs.append(sub.strip().lower().replace("/", "\\"))
+        cfg_out["protected_path_substrings"] = clean_subs
+
+    if "ping_servers" in cfg_in:
+        raw_srvs = cfg_in["ping_servers"]
+        if not isinstance(raw_srvs, list) or len(raw_srvs) > MAX_PING_SERVERS:
+            raise ValueError(f"Поле 'ping_servers' должно быть списком до {MAX_PING_SERVERS} серверов")
+        cfg_out["ping_servers"] = [_validate_ping_server_entry(s) for s in raw_srvs]
+
+    if "scenario_profiles" in cfg_in:
+        raw_profs = cfg_in["scenario_profiles"]
+        if not isinstance(raw_profs, dict) or len(raw_profs) > MAX_SCENARIO_PROFILES:
+            raise ValueError(
+                f"Поле 'scenario_profiles' должно быть объектом до {MAX_SCENARIO_PROFILES} профилей"
+            )
+        clean_profs: dict[str, Any] = {}
+        for pname, pval in raw_profs.items():
+            if not isinstance(pname, str) or not (1 <= len(pname.strip()) <= 100) or _has_control_chars(pname):
+                raise ValueError(f"Некорректное имя сценария в 'scenario_profiles': {pname!r}")
+            key_name = pname.strip()
+            if isinstance(pval, list):
+                if len(pval) > MAX_EXCEPT_APPS:
+                    raise ValueError(f"Слишком много записей в сценарии '{key_name}'")
+                clean_profs[key_name] = [
+                    _validate_except_app_entry(it, field_name=f"scenario_profiles.{key_name}")
+                    for it in pval
+                ]
+            elif isinstance(pval, dict):
+                sc_apps_raw = pval.get("except_apps", [])
+                if not isinstance(sc_apps_raw, list) or len(sc_apps_raw) > MAX_EXCEPT_APPS:
+                    raise ValueError(f"Некорректный список 'except_apps' в сценарии '{key_name}'")
+                sc_entry: dict[str, Any] = {
+                    "except_apps": [
+                        _validate_except_app_entry(it, field_name=f"scenario_profiles.{key_name}")
+                        for it in sc_apps_raw
+                    ]
+                }
+                if "protected_exe_names" in pval:
+                    sc_exes = pval["protected_exe_names"]
+                    if not isinstance(sc_exes, list) or len(sc_exes) > MAX_PROTECTED_ITEMS:
+                        raise ValueError(f"Некорректный 'protected_exe_names' в сценарии '{key_name}'")
+                    sc_entry["protected_exe_names"] = [
+                        _validate_exe_name(e, field_name=f"scenario_profiles.{key_name}.protected_exe_names")
+                        for e in sc_exes
+                    ]
+                if "protected_keywords" in pval:
+                    sc_kws = pval["protected_keywords"]
+                    if not isinstance(sc_kws, list) or len(sc_kws) > MAX_PROTECTED_ITEMS:
+                        raise ValueError(f"Некорректный 'protected_keywords' в сценарии '{key_name}'")
+                    for kw in sc_kws:
+                        if not isinstance(kw, str) or _has_control_chars(kw) or not (2 <= len(kw.strip()) <= 100):
+                            raise ValueError(f"Некорректный 'protected_keywords' в сценарии '{key_name}'")
+                    sc_entry["protected_keywords"] = [kw.strip().lower() for kw in sc_kws]
+                if "protected_path_substrings" in pval:
+                    sc_subs = pval["protected_path_substrings"]
+                    if not isinstance(sc_subs, list) or len(sc_subs) > MAX_PROTECTED_ITEMS:
+                        raise ValueError(f"Некорректный 'protected_path_substrings' в сценарии '{key_name}'")
+                    for sub in sc_subs:
+                        if not isinstance(sub, str) or _has_control_chars(sub) or not (2 <= len(sub.strip()) <= 260):
+                            raise ValueError(f"Некорректный 'protected_path_substrings' в сценарии '{key_name}'")
+                    sc_entry["protected_path_substrings"] = [
+                        sub.strip().lower().replace("/", "\\") for sub in sc_subs
+                    ]
+                clean_profs[key_name] = sc_entry
+            else:
+                raise ValueError(f"Некорректный формат сценария '{key_name}'")
+        cfg_out["scenario_profiles"] = clean_profs
 
     except_raw = raw.get("except_apps", [])
-    if not isinstance(except_raw, list):
-        raise ValueError("Некорректный формат секции 'except_apps'")
-    except_out = [
-        item for item in except_raw if isinstance(item, dict) and str(item.get("appPath", "")).strip()
-    ]
+    if not isinstance(except_raw, list) or len(except_raw) > MAX_EXCEPT_APPS:
+        raise ValueError(f"Некорректный формат секции 'except_apps' (до {MAX_EXCEPT_APPS} записей)")
+    except_out = [_validate_except_app_entry(item) for item in except_raw]
 
     ignored_raw = raw.get("ignored_exes", [])
-    if not isinstance(ignored_raw, list):
-        ignored_raw = []
-    ignored_out = [str(p).strip() for p in ignored_raw if str(p).strip()]
+    if not isinstance(ignored_raw, list) or len(ignored_raw) > MAX_IGNORED_EXES:
+        raise ValueError(f"Некорректный формат секции 'ignored_exes' (до {MAX_IGNORED_EXES} записей)")
+    ignored_out = [
+        _validate_windows_abs_path(p, field_name="ignored_exes", require_exe=True)
+        for p in ignored_raw
+    ]
 
     return {
         "config": cfg_out,
@@ -759,11 +1104,8 @@ class ActivityLog:
         return parsed[: self.max_events]
 
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = [ev.to_dict() for ev in self._events[: self.max_events]]
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        _atomic_write_json(self.path, payload)
 
     def record(self, kind: str, summary: str, count: int = 0) -> ActivityEvent:
         """Записать новое событие в начало журнала."""
@@ -789,85 +1131,69 @@ class ActivityLog:
             self._save_locked()
 
 
+def download_verified_update_exe(
+    download_url: str,
+    dest_path: str | Path,
+    *,
+    signature_url: str | None = None,
+    signature_bytes: bytes | None = None,
+    public_key_hex: str = RELEASE_ED25519_PUBLIC_KEY_HEX,
+    on_progress: Callable[[int, int], None] | None = None,
+    timeout_s: float = 60.0,
+    require_signature: bool = True,
+) -> tuple[Path, str]:
+    """Скачать новый .exe релиз с проверкой домена, размера, PE-заголовка и подписи Ed25519."""
+    return download_and_verify_update(
+        download_url,
+        dest_path,
+        signature_url=signature_url,
+        signature_bytes=signature_bytes,
+        public_key_hex=public_key_hex,
+        user_agent=f"AmneziaExclusionWatcher/{APP_VERSION}",
+        on_progress=on_progress,
+        timeout_s=timeout_s,
+        require_signature=require_signature,
+    )
+
+
 def download_update_exe(
     download_url: str,
     dest_path: str | Path,
     on_progress: Callable[[int, int], None] | None = None,
     timeout_s: float = 60.0,
+    *,
+    signature_url: str | None = None,
+    signature_bytes: bytes | None = None,
+    public_key_hex: str = RELEASE_ED25519_PUBLIC_KEY_HEX,
+    require_signature: bool = True,
 ) -> Path:
-    """Скачать новый .exe релиз, отслеживая прогресс, и проверить PE-сигнатуру MZ."""
-    target = Path(dest_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(
+    """Скачать новый .exe релиз, проверить подпись Ed25519 и целостность, вернуть путь."""
+    path, _ = download_verified_update_exe(
         download_url,
-        headers={"User-Agent": f"AmneziaExclusionWatcher/{APP_VERSION}"},
+        dest_path,
+        signature_url=signature_url,
+        signature_bytes=signature_bytes,
+        public_key_hex=public_key_hex,
+        on_progress=on_progress,
+        timeout_s=timeout_s,
+        require_signature=require_signature,
     )
-    downloaded = 0
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp, target.open("wb") as out:
-        raw_total = resp.headers.get("Content-Length") or "0"
-        total = int(raw_total) if str(raw_total).isdigit() else 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if on_progress is not None:
-                on_progress(downloaded, total)
-
-    size = target.stat().st_size if target.is_file() else 0
-    if size < 1_000_000:
-        raise ValueError(f"Скачанный файл слишком мал ({size} байт)")
-    with target.open("rb") as fh:
-        magic = fh.read(2)
-    if magic != b"MZ":
-        raise ValueError("Скачанный файл не является корректным исполняемым PE (.exe)")
-    return target
+    return path
 
 
 def launch_self_update_script(
     new_exe: str | Path,
     current_exe: str | Path,
     pid: int,
+    expected_sha256: str | None = None,
 ) -> Path:
-    """Создать .cmd-скрипт замены текущего .exe после выхода процесса и запустить его в фоне."""
-    cmd_path = Path(tempfile.gettempdir()) / "amnezia_self_update.cmd"
-    src = str(Path(new_exe))
-    dst = str(Path(current_exe))
-    script = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        ":waitloop\r\n"
-        f'tasklist /FI "PID eq {int(pid)}" /NH | findstr /R "\\<{int(pid)}\\>" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto waitloop\r\n"
-        ")\r\n"
-        "set /a tries=0\r\n"
-        ":copyloop\r\n"
-        f'move /y "{src}" "{dst}" >nul 2>nul\r\n'
-        "if errorlevel 1 (\r\n"
-        "  set /a tries+=1\r\n"
-        "  if %tries% lss 10 (\r\n"
-        "    timeout /t 1 /nobreak >nul\r\n"
-        "    goto copyloop\r\n"
-        "  )\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n"
-        f'start "" "{dst}"\r\n'
-        'del "%~f0"\r\n'
+    """Безопасно запустить верифицированный новый EXE в режиме --apply-update без CMD-скрипта."""
+    return launch_self_update_helper(
+        new_exe,
+        current_exe,
+        pid,
+        expected_sha256=expected_sha256,
     )
-    cmd_path.write_text(script, encoding="utf-8")
-    flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-    subprocess.Popen(
-        ["cmd.exe", "/c", str(cmd_path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        creationflags=flags,
-        close_fds=True,
-    )
-    return cmd_path
 
 
 def get_active_dns_servers() -> list[str]:
@@ -895,7 +1221,7 @@ def get_active_dns_servers() -> list[str]:
                                 continue
                             for token in re.split(r"[\s,;]+", raw.strip()):
                                 addr = token.strip()
-                                if not addr or addr == "0.0.0.0":
+                                if not addr or addr == "0.0.0.0":  # nosec B104 - DNS filter, not bind
                                     continue
                                 if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", addr) or ":" in addr:
                                     low = addr.lower()
@@ -910,21 +1236,31 @@ def get_active_dns_servers() -> list[str]:
 
 
 def resolve_shortcut_lnk(lnk_path: str | Path) -> str | None:
-    """Извлечь путь к целевому .exe из Windows-ярлыка (.lnk)."""
-    src = Path(lnk_path)
+    """Безопасно извлечь путь к целевому .exe из Windows-ярлыка (.lnk) без интерполяции в команду."""
+    raw_str = str(lnk_path).strip()
+    if not raw_str or _has_control_chars(raw_str):
+        return None
+    src = Path(raw_str)
     if not src.is_file() or src.suffix.lower() != ".lnk":
         return None
-    escaped = str(src).replace("'", "''")
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(ps_exe):
+        return None
+    # Путь передаётся исключительно через переменную окружения (без интерполяции в скрипт)
     ps_cmd = (
-        f"$sh = New-Object -ComObject WScript.Shell; "
-        f"$sc = $sh.CreateShortcut('{escaped}'); "
-        f"$sc.TargetPath"
+        "$sh = New-Object -ComObject WScript.Shell; "
+        "$sc = $sh.CreateShortcut($env:AMNEZIA_LNK_PATH); "
+        "[Console]::Out.Write($sc.TargetPath)"
     )
+    env = os.environ.copy()
+    env["AMNEZIA_LNK_PATH"] = str(src.resolve())
     try:
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
             capture_output=True,
             text=True,
+            env=env,
             creationflags=subprocess.CREATE_NO_WINDOW,
             timeout=5,
             check=False,

@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
 import subprocess
+import tempfile
 import time
 import winreg
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from security_hardening import is_reparse_point
+
 REG_PATH = r"Software\AmneziaVPN.ORG\AmneziaVPN\Conf"
 VALUE_NAME = "ExceptApps"
 DEFAULT_AMNEZIA_EXE = r"C:\Program Files\AmneziaVPN\AmneziaVPN.exe"
+MAX_BACKUP_FILE_SIZE = 2 * 1024 * 1024  # 2 МБ
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 # QDataStream::Qt_4_0: QMetaType::QJsonArray (47) + 97 = 144; байт is_null отсутствует в Qt_4_0.
 QT_QJSONARRAY_TYPE_ID = 144
@@ -66,13 +72,37 @@ def read_except_apps() -> list[dict]:
         return []
 
 
+def _system32_exe(name: str) -> str:
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    full = os.path.join(sys_root, "System32", name)
+    return full if os.path.isfile(full) else name
+
+
+def _is_safe_local_exe_path(path: str, *, require_amnezia_name: bool = False) -> bool:
+    cleaned = str(path).strip()
+    if not cleaned or len(cleaned) > 260 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return False
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        return False
+    if not _WIN_DRIVE_PATH_RE.match(cleaned):
+        return False
+    if ".." in re.split(r"[\\/]+", cleaned):
+        return False
+    if not cleaned.lower().endswith(".exe"):
+        return False
+    if require_amnezia_name and os.path.basename(cleaned).lower() != "amneziavpn.exe":
+        return False
+    return True
+
+
 def is_amnezia_running() -> bool:
     """Проверить, запущен ли клиент AmneziaVPN.exe."""
     result = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq AmneziaVPN.exe", "/NH"],
+        [_system32_exe("tasklist.exe"), "/FI", "IMAGENAME eq AmneziaVPN.exe", "/NH"],
         capture_output=True,
         text=True,
         creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=10,
         check=False,
     )
     return "AmneziaVPN.exe" in result.stdout
@@ -86,9 +116,10 @@ def _stop_amnezia_ui() -> bool:
     if not is_amnezia_running():
         return False
     subprocess.run(
-        ["taskkill", "/IM", "AmneziaVPN.exe", "/F"],
+        [_system32_exe("taskkill.exe"), "/IM", "AmneziaVPN.exe", "/F"],
         capture_output=True,
         creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=10,
         check=False,
     )
     time.sleep(1.5)
@@ -96,11 +127,15 @@ def _stop_amnezia_ui() -> bool:
 
 
 def _launch_amnezia_ui(amnezia_exe: str) -> None:
-    if not os.path.isfile(amnezia_exe):
+    if (
+        not _is_safe_local_exe_path(amnezia_exe, require_amnezia_name=True)
+        or not os.path.isfile(amnezia_exe)
+        or is_reparse_point(amnezia_exe)
+    ):
         return
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     subprocess.Popen(
-        [amnezia_exe],
+        [os.path.normpath(amnezia_exe)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
@@ -112,23 +147,43 @@ def _launch_amnezia_ui(amnezia_exe: str) -> None:
 def restart_amnezia_ui(amnezia_exe: str = DEFAULT_AMNEZIA_EXE) -> bool:
     """Перезапустить (или запустить) AmneziaVPN.exe. Возвращает True, если запуск выполнен."""
     _stop_amnezia_ui()
-    if not os.path.isfile(amnezia_exe):
+    if (
+        not _is_safe_local_exe_path(amnezia_exe, require_amnezia_name=True)
+        or not os.path.isfile(amnezia_exe)
+        or is_reparse_point(amnezia_exe)
+    ):
         return False
     _launch_amnezia_ui(amnezia_exe)
     return True
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _write_backup(backup_dir: Path, apps: list[dict], keep_history: int = 15) -> Path:
-    """Сохранить актуальный backup-файл и резервную копию с меткой времени."""
+    """Атомарно сохранить актуальный backup-файл и резервную копию с меткой времени."""
     backup_dir.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(apps, ensure_ascii=False, indent=2)
 
     latest_file = backup_dir / "except_apps_backup.json"
-    latest_file.write_text(payload, encoding="utf-8")
+    _atomic_write_text(latest_file, payload)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     dated_file = backup_dir / f"except_apps_{stamp}.json"
-    dated_file.write_text(payload, encoding="utf-8")
+    _atomic_write_text(dated_file, payload)
 
     dated_backups = sorted(
         (
@@ -221,6 +276,8 @@ def apply_except_apps_list(
         raw_path = str(item.get("appPath", "")).strip()
         if not raw_path:
             raise ValueError("В элементе отсутствует 'appPath'")
+        if not _is_safe_local_exe_path(raw_path):
+            raise ValueError(f"Небезопасный или некорректный путь в 'appPath': {raw_path!r}")
         qt_path = _normalize_qt_path(raw_path)
         key = qt_path.lower()
         if key in seen:
@@ -252,11 +309,16 @@ def restore_except_apps_from_backup(
     restart_amnezia: bool = True,
     amnezia_exe: str = DEFAULT_AMNEZIA_EXE,
 ) -> int:
-    """Восстановить список ExceptApps из JSON-бэкапа и вернуть количество записей."""
+    """Восстановить список ExceptApps из JSON-бэкапа с проверкой размера и структуры."""
     src = Path(backup_file)
+    if not src.is_file():
+        raise FileNotFoundError(f"Файл резервной копии не найден: {src}")
+    size = src.stat().st_size
+    if size == 0 or size > MAX_BACKUP_FILE_SIZE:
+        raise ValueError(f"Недопустимый размер файла резервной копии: {size} байт")
     data = json.loads(src.read_text(encoding="utf-8"))
-    if not isinstance(data, list):
-        raise ValueError("Файл резервной копии должен содержать JSON-массив")
+    if not isinstance(data, list) or len(data) > 5000:
+        raise ValueError("Файл резервной копии должен содержать JSON-массив (до 5000 записей)")
     return apply_except_apps_list(
         data,
         backup_dir=backup_dir,

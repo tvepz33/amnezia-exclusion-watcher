@@ -136,7 +136,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ping_tab_servers": "Мои серверы / .conf",
         "ping_current_desc": (
             "Подключитесь к локации в AmneziaVPN и нажмите «Проверить текущий VPN». "
-            "Переключите страну и нажмите снова — таблица сохранит результаты для сравнения пинга."
+            "При включённой геолокации внешний IP передаётся сторонним сервисам ipwho.is / ipapi.co (отключается в Настройках)."
         ),
         "ping_btn_test_current": "Проверить текущий VPN",
         "ping_btn_clear_history": "Очистить историю",
@@ -281,6 +281,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ping_presets_added_msg": "Добавлено игровых серверов: {added}.",
         "update_badge_text": "⬆ v{version}",
         "settings_check_updates_cb": "Автоматически проверять обновления на GitHub при запуске",
+        "settings_geo_ip_cb": "Определять внешний IP и геолокацию при проверке VPN (передаёт IP в ipwho.is / ipapi.co)",
+        "geo_ip_disabled_value": "Отключено (приватность)",
         "settings_dnd_cb": "Режим «Не беспокоить»: откладывать всплывающие окна во время полноэкранных игр",
         "settings_btn_check_updates": "Проверить обновления",
         "update_checking_msg": "Проверка обновлений на GitHub...",
@@ -549,7 +551,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ping_tab_servers": "My Servers / .conf",
         "ping_current_desc": (
             "Connect to a location in AmneziaVPN and click «Test Current VPN». "
-            "Switch countries and test again — the table keeps history so you can compare latency."
+            "When GeoIP is enabled, your external IP is sent to third-party services ipwho.is / ipapi.co (can be disabled in Settings)."
         ),
         "ping_btn_test_current": "Test Current VPN",
         "ping_btn_clear_history": "Clear History",
@@ -694,6 +696,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ping_presets_added_msg": "Gaming servers added: {added}.",
         "update_badge_text": "⬆ v{version}",
         "settings_check_updates_cb": "Automatically check for updates on GitHub at startup",
+        "settings_geo_ip_cb": "Detect external IP & geolocation during VPN checks (sends IP to ipwho.is / ipapi.co)",
+        "geo_ip_disabled_value": "Disabled (privacy)",
         "settings_dnd_cb": "Do Not Disturb: defer confirmation dialogs during fullscreen games",
         "settings_btn_check_updates": "Check for Updates",
         "update_checking_msg": "Checking GitHub for updates...",

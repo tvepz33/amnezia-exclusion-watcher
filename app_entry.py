@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -38,6 +39,13 @@ from autostart import is_autostart_enabled, set_autostart
 from i18n import detect_system_language, normalize_lang, t
 from ping_tester import CurrentVpnProbe, PingServer, fetch_current_ip_info
 from themes import DEFAULT_THEME, SUPPORTED_THEMES, THEME_DISPLAY_NAMES, normalize_theme
+from security_hardening import (
+    harden_directory_acl,
+    harden_dll_search_order,
+    is_reparse_point,
+    is_safe_regex_pattern,
+)
+from update_security import apply_staged_update, cleanup_update_artifacts
 from win_utils import (
     BUILTIN_SCENARIO_KEYS,
     BUILTIN_SCENARIOS,
@@ -51,6 +59,7 @@ from win_utils import (
     check_github_update,
     detect_streaming_app_running,
     download_update_exe,
+    download_verified_update_exe,
     export_profile,
     get_active_dns_servers,
     get_amnezia_status,
@@ -127,6 +136,7 @@ def get_data_dir() -> Path:
         local_app = os.environ.get("LOCALAPPDATA", str(Path.home()))
         data_dir = Path(local_app) / "AmneziaExclusionWatcher"
         data_dir.mkdir(parents=True, exist_ok=True)
+        harden_directory_acl(data_dir)
         return data_dir
     return Path(__file__).resolve().parent
 
@@ -191,6 +201,7 @@ def build_default_config() -> dict:
         "restart_on_auto_remove": False,
         "dnd_fullscreen": True,
         "check_updates": True,
+        "geo_ip_enabled": True,
         "reactive_watch": True,
         "notify_vpn_drop": True,
         "global_hotkey_enabled": False,
@@ -527,7 +538,7 @@ def resolve_builtin_scenario(
         )
 
     protected_set = set(new_exes)
-    noise_re = re.compile(cfg.get("noise_regex", DEFAULT_NOISE_REGEX))
+    noise_re = _compile_noise_regex(cfg)
     bypass_mode = str(spec["bypass_mode"])
     paths: set[str] = set()
 
@@ -580,42 +591,70 @@ def resolve_builtin_scenario(
     return target_apps, new_exes, new_keywords, new_substrings
 
 
+def _compile_noise_regex(cfg: dict) -> re.Pattern[str]:
+    raw = cfg.get("noise_regex", DEFAULT_NOISE_REGEX)
+    if isinstance(raw, str) and is_safe_regex_pattern(raw):
+        return re.compile(raw)
+    return re.compile(DEFAULT_NOISE_REGEX)
+
+
+def _atomic_write_json_file(target: Path, payload: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def save_config(cfg: dict) -> None:
-    """Атомарно сохранить config.json."""
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(CONFIG_PATH)
+    """Атомарно сохранить config.json через уникальный временный файл."""
+    _atomic_write_json_file(CONFIG_PATH, cfg)
 
 
 def ensure_config(logger: logging.Logger | None = None) -> dict:
-    """Загрузить config.json или автоматически создать его на первом запуске."""
+    """Загрузить config.json или автоматически создать его на первом запуске / при повреждении."""
     if not CONFIG_PATH.is_file():
         cfg = build_default_config()
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json_file(CONFIG_PATH, cfg)
         if logger is not None:
             logger.info(
                 "Создан config.json по умолчанию (%d отслеживаемых папок)",
                 len(cfg.get("watch_dirs", [])),
             )
         return cfg
-    with CONFIG_PATH.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+    try:
+        with CONFIG_PATH.open("r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            return loaded
+    except Exception as exc:
+        if logger is not None:
+            logger.warning("Повреждённый config.json, используется конфигурация по умолчанию: %s", exc)
+    return build_default_config()
 
 
 def load_state() -> dict[str, list]:
     if not STATE_PATH.is_file():
         return {"known_exes": [], "ignored_exes": [], "ping_history": []}
-    with STATE_PATH.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    try:
+        with STATE_PATH.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {"known_exes": [], "ignored_exes": [], "ping_history": []}
+    except Exception:
+        return {"known_exes": [], "ignored_exes": [], "ping_history": []}
     raw_history = data.get("ping_history", [])
     return {
-        "known_exes": list(data.get("known_exes", [])),
-        "ignored_exes": list(data.get("ignored_exes", [])),
+        "known_exes": list(data.get("known_exes", [])) if isinstance(data.get("known_exes"), list) else [],
+        "ignored_exes": list(data.get("ignored_exes", [])) if isinstance(data.get("ignored_exes"), list) else [],
         "ping_history": list(raw_history) if isinstance(raw_history, list) else [],
     }
 
@@ -637,14 +676,11 @@ def save_state(
         "ignored_exes": sorted(ignored_exes),
         "ping_history": existing_history,
     }
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = STATE_PATH.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(STATE_PATH)
+    _atomic_write_json_file(STATE_PATH, payload)
 
 
 def scan_with_config(cfg: dict) -> set[str]:
-    noise_re = re.compile(cfg["noise_regex"])
+    noise_re = _compile_noise_regex(cfg)
     return scan_executables(
         watch_dirs=cfg.get("watch_dirs", []),
         max_depth=int(cfg.get("max_depth", 4)),
@@ -827,83 +863,6 @@ def run_scan_once(cfg: dict, logger: logging.Logger) -> None:
     )
 
 
-def _open_vpn_apps_manager(logger: logging.Logger) -> None:
-    """Открыть окно управления приложениями через VPN и синхронизировать AmneziaVPN."""
-    cfg = ensure_config(logger)
-    current_exes = [
-        str(e).lower()
-        for e in cfg.get("protected_exe_names", [])
-        if str(e).lower() not in SYSTEM_PROTECTED_EXE_NAMES
-    ]
-    current_keywords = [str(k).lower() for k in cfg.get("protected_keywords", [])]
-
-    saved, new_exes, new_keywords, sync_amnezia = manage_vpn_apps_dialog(
-        current_exes, current_keywords
-    )
-    if not saved:
-        return
-
-    new_exes_set = {e.lower() for e in new_exes}
-    cfg["protected_exe_names"] = sorted(new_exes_set | SYSTEM_PROTECTED_EXE_NAMES)
-    cfg["protected_keywords"] = sorted({k.lower() for k in new_keywords})
-
-    paired_values = {v.lower() for v in PAIRED_DEFAULT_SUBSTRINGS.values()}
-    kept_substrings = [
-        str(s)
-        for s in cfg.get("protected_path_substrings", [])
-        if str(s).lower() not in SYSTEM_PROTECTED_SUBSTRINGS
-        and str(s).lower() not in paired_values
-    ]
-    for exe, sub in PAIRED_DEFAULT_SUBSTRINGS.items():
-        if exe in new_exes_set:
-            kept_substrings.append(sub)
-    for sys_sub in sorted(SYSTEM_PROTECTED_SUBSTRINGS):
-        kept_substrings.append(sys_sub)
-    cfg["protected_path_substrings"] = kept_substrings
-
-    save_config(cfg)
-    logger.info(
-        "Обновлён список приложений через VPN: exes=%d, keywords=%d",
-        len(new_exes_set),
-        len(cfg["protected_keywords"]),
-    )
-
-    if sync_amnezia:
-        user_substrings = [
-            s for s in kept_substrings if s.lower() not in SYSTEM_PROTECTED_SUBSTRINGS
-        ]
-        to_remove = find_matching_except_apps(
-            read_except_apps(),
-            new_exes_set,
-            user_substrings,
-            cfg["protected_keywords"],
-        )
-        if to_remove:
-            defer = bool(cfg.get("defer_amnezia_restart", False))
-            _, removed_count, total = update_except_apps(
-                add_paths=[],
-                remove_paths=to_remove,
-                backup_dir=BACKUP_DIR,
-                restart_amnezia=not defer,
-                amnezia_exe=cfg.get("amnezia_exe", DEFAULT_AMNEZIA_EXE),
-            )
-            if defer and removed_count > 0 and on_deferred_restart is not None:
-                on_deferred_restart()
-            logger.info(
-                "Удалено из обхода AmneziaVPN для работы через VPN (%d): %s",
-                removed_count,
-                ", ".join(to_remove),
-            )
-            show_info(
-                "AmneziaVPN Watcher",
-                f"Список сохранён.\nУбрано из обхода AmneziaVPN: {removed_count} "
-                f"(теперь идут через VPN).\nВсего в списке обхода: {total}.",
-            )
-            return
-
-    show_info("AmneziaVPN Watcher", "Список приложений через VPN сохранён.")
-
-
 def _load_tray_image() -> Image.Image:
     ico_path = _get_resource_path(os.path.join("assets", "app_icon.ico"))
     if ico_path.is_file():
@@ -929,7 +888,7 @@ def _run_initial_games_scan(
     parent: object | None = None,
 ) -> None:
     lang = get_config_language(cfg)
-    noise_re = re.compile(cfg["noise_regex"])
+    noise_re = _compile_noise_regex(cfg)
     existing_apps = read_except_apps()
     candidates = scan_initial_games_and_launchers(
         protected_names=set(cfg.get("protected_exe_names", [])),
@@ -1268,6 +1227,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
                 "restart_on_auto_remove": bool(cur_cfg.get("restart_on_auto_remove", False)),
                 "dnd_fullscreen": bool(cur_cfg.get("dnd_fullscreen", True)),
                 "check_updates": bool(cur_cfg.get("check_updates", True)),
+                "geo_ip_enabled": bool(cur_cfg.get("geo_ip_enabled", True)),
                 "reactive_watch": bool(cur_cfg.get("reactive_watch", True)),
                 "notify_vpn_drop": bool(cur_cfg.get("notify_vpn_drop", True)),
                 "global_hotkey_enabled": bool(cur_cfg.get("global_hotkey_enabled", False)),
@@ -1327,6 +1287,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             global_hotkey_enabled: bool = False,
             auto_switch_streaming: bool = False,
             defer_amnezia_restart: bool = False,
+            geo_ip_enabled: bool = True,
         ) -> None:
             latest_cfg = ensure_config(logger)
             latest_cfg["poll_interval_seconds"] = max(60, int(poll_seconds))
@@ -1336,6 +1297,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             latest_cfg["theme"] = current_theme[0]
             latest_cfg["dnd_fullscreen"] = bool(dnd_fullscreen)
             latest_cfg["check_updates"] = bool(check_updates)
+            latest_cfg["geo_ip_enabled"] = bool(geo_ip_enabled)
             latest_cfg["reactive_watch"] = bool(reactive_watch)
             latest_cfg["notify_vpn_drop"] = bool(notify_vpn_drop)
             latest_cfg["global_hotkey_enabled"] = bool(global_hotkey_enabled)
@@ -1503,7 +1465,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
         def _find_noisy_bypass_cb() -> list[tuple[str, str]]:
             latest_cfg = ensure_config(logger)
-            noise_re = re.compile(latest_cfg.get("noise_regex", DEFAULT_NOISE_REGEX))
+            noise_re = _compile_noise_regex(latest_cfg)
             return find_noisy_except_apps(read_except_apps(), noise_re)
 
         def _inspect_routes_cb() -> list[AppRouteStatus]:
@@ -1573,13 +1535,30 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             cur_l = current_lang[0]
             if not getattr(sys, "frozen", False):
                 return False, t("update_source_mode_msg", cur_l)
+            if not info.is_newer:
+                return False, t("update_uptodate_msg", cur_l, current=info.current_version)
             try:
                 dl_url = info.download_url or info.release_url
-                staged = DATA_DIR / f"update_v{info.latest_version}.exe.new"
-                download_update_exe(dl_url, staged, on_progress=on_progress)
-                launch_self_update_script(staged, sys.executable, os.getpid())
+                safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", info.latest_version)[:32] or "latest"
+                staged = DATA_DIR / f"update_v{safe_ver}.exe"
+                staged_path, verified_sha = download_verified_update_exe(
+                    dl_url,
+                    staged,
+                    signature_url=info.signature_url or None,
+                    on_progress=on_progress,
+                )
+                launch_self_update_script(
+                    staged_path,
+                    sys.executable,
+                    os.getpid(),
+                    expected_sha256=verified_sha,
+                )
                 activity_log.record("update", f"v{info.latest_version}", 1)
-                logger.info("Обновление v%s скачано, выполняется перезапуск.", info.latest_version)
+                logger.info(
+                    "Обновление v%s прошло проверку подписи Ed25519 (sha256=%s...), выполняется перезапуск.",
+                    info.latest_version,
+                    verified_sha[:12],
+                )
                 ui_queue.put(_quit_all)
                 return True, t("update_restarting_msg", cur_l)
             except Exception as exc:
@@ -1598,7 +1577,13 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             return health.ok
 
         def _collect_diagnostics_cb() -> NetworkDiagnostics:
-            loc, ip = fetch_current_ip_info()
+            cur_cfg = ensure_config(logger)
+            geo_enabled = bool(cur_cfg.get("geo_ip_enabled", True))
+            if geo_enabled:
+                loc, ip = fetch_current_ip_info(allow_geo_lookup=True)
+            else:
+                loc = t("geo_ip_disabled_value", current_lang[0])
+                ip = "—"
             dns = get_active_dns_servers()
             st = get_amnezia_status()
             health = check_split_tunnel_health()
@@ -1863,10 +1848,21 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             try:
                 data = import_profile(fp)
                 latest_cfg = ensure_config(logger)
-                latest_cfg.update(data["config"])
-                current_lang[0] = get_config_language(latest_cfg)
-                current_theme[0] = get_config_theme(latest_cfg)
-                save_config(latest_cfg)
+                merged_cfg = dict(latest_cfg)
+                merged_cfg.update(data["config"])
+                # Гарантируем сохранение системной защиты AmneziaVPN после импорта профиля
+                merged_cfg["protected_exe_names"] = sorted(
+                    {str(e).lower() for e in merged_cfg.get("protected_exe_names", []) if str(e).strip()}
+                    | SYSTEM_PROTECTED_EXE_NAMES
+                )
+                merged_cfg["protected_path_substrings"] = sorted(
+                    {str(s).lower() for s in merged_cfg.get("protected_path_substrings", []) if str(s).strip()}
+                    | SYSTEM_PROTECTED_SUBSTRINGS
+                )
+                current_lang[0] = get_config_language(merged_cfg)
+                current_theme[0] = get_config_theme(merged_cfg)
+                save_config(merged_cfg)
+                latest_cfg = merged_cfg
                 if data["ignored_exes"]:
                     ignored_exes.update(normalize_win_path(p) for p in data["ignored_exes"])
                     save_state(known_exes, ignored_exes)
@@ -1939,8 +1935,13 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
             on_save_settings=_save_settings_cb,
             on_scan_now=_trigger_scan_now,
             on_scan_initial_games=_trigger_scan_initial,
-            on_open_config=lambda: (ensure_config(logger), os.startfile(str(CONFIG_PATH))),
-            on_open_folder=lambda: os.startfile(str(DATA_DIR)),
+            on_open_config=lambda: (
+                ensure_config(logger),
+                os.startfile(str(CONFIG_PATH)) if not is_reparse_point(CONFIG_PATH) else None,
+            ),
+            on_open_folder=lambda: (
+                os.startfile(str(DATA_DIR)) if not is_reparse_point(DATA_DIR) else None
+            ),
             on_quit_app=_quit_all,
             on_restart_amnezia=_restart_amnezia_cb,
             on_review_pending=_review_pending_cb,
@@ -2414,6 +2415,7 @@ def run_tray_app(cfg: dict, logger: logging.Logger, background_mode: bool) -> No
 
 
 def main() -> None:
+    harden_dll_search_order()
     parser = argparse.ArgumentParser(description="Мониторинг приложений для исключений AmneziaVPN")
     parser.add_argument(
         "--background",
@@ -2452,7 +2454,25 @@ def main() -> None:
         default=None,
         help="Переопределить тему интерфейса (amnezia, cyber, fluent)",
     )
+    parser.add_argument("--apply-update", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pid", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--source", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--target", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--sha256", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--cleanup-update", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.apply_update:
+        apply_staged_update(
+            pid=args.pid,
+            source_exe=args.source,
+            target_exe=args.target,
+            expected_sha256=args.sha256,
+        )
+        return
+
+    if args.cleanup_update:
+        cleanup_update_artifacts(args.cleanup_update, DATA_DIR, sys.executable)
 
     logger = setup_logging()
     cfg = ensure_config(logger)

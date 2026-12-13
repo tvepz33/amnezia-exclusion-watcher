@@ -16,6 +16,13 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from security_hardening import load_system_dll
+from update_security import open_trusted_https
+
+MAX_CONF_FILE_SIZE = 512 * 1024  # 512 КБ
+MAX_GEO_RESPONSE_SIZE = 64 * 1024  # 64 КБ
+GEO_IP_ALLOWED_HOSTS: frozenset[str] = frozenset({"ipwho.is", "ipapi.co"})
+
 TCP_FIRST_PORTS = {80, 443, 8080, 8443, 2053, 2083, 2087, 2096}
 CURRENT_VPN_TARGETS: list[tuple[str, str, int]] = [
     ("Cloudflare", "1.1.1.1", 443),
@@ -47,7 +54,7 @@ class _ICMP_ECHO_REPLY(ctypes.Structure):
     ]
 
 
-_iphlpapi = ctypes.WinDLL("iphlpapi.dll")
+_iphlpapi = load_system_dll("iphlpapi.dll")
 _iphlpapi.IcmpCreateFile.restype = wintypes.HANDLE
 _iphlpapi.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
 _iphlpapi.IcmpSendEcho.argtypes = [
@@ -224,18 +231,25 @@ def parse_server_input(name: str, address: str) -> PingServer | None:
     else:
         host = raw_addr
 
-    if not host or any(ch.isspace() for ch in host):
+    if not host or len(host) > 253 or any(ch.isspace() or ord(ch) < 32 for ch in host):
+        return None
+    if any(ord(ch) < 32 for ch in clean_name):
         return None
     if port is not None and not (1 <= port <= 65535):
         return None
 
-    return PingServer(name=clean_name or host, host=host, port=port)
+    return PingServer(name=(clean_name or host)[:100], host=host, port=port)
 
 
 def parse_conf_file(path: str | Path) -> PingServer | None:
     """Извлечь Endpoint и имя сервера из файла конфигурации WireGuard / AmneziaWG (.conf)."""
     file_path = Path(path)
     if not file_path.is_file():
+        return None
+    try:
+        if file_path.stat().st_size > MAX_CONF_FILE_SIZE:
+            return None
+    except OSError:
         return None
     text = file_path.read_text(encoding="utf-8", errors="ignore")
     match = re.search(r"(?im)^\s*Endpoint\s*=\s*([^\r\n#;]+)", text)
@@ -426,20 +440,35 @@ def measure_servers_parallel(
     return results
 
 
-def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
-    """Определить текущую страну/город и внешний IP через публичный HTTPS JSON API."""
+def fetch_current_ip_info(
+    timeout_s: float = 4.0,
+    allow_geo_lookup: bool = True,
+) -> tuple[str, str]:
+    """Определить текущую страну/город и внешний IP через публичный HTTPS JSON API.
+
+    При allow_geo_lookup=False внешние запросы к ipwho.is / ipapi.co не выполняются.
+    """
+    if not allow_geo_lookup:
+        return "—", "—"
+
     endpoints = (
         ("https://ipwho.is/", "country", "city", "ip"),
         ("https://ipapi.co/json/", "country_name", "city", "ip"),
     )
     for url, country_key, city_key, ip_key in endpoints:
         try:
-            req = urllib.request.Request(
+            with open_trusted_https(
                 url,
                 headers={"User-Agent": "AmneziaExclusionWatcher/1.7"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                timeout_s=timeout_s,
+                allowed_hosts=GEO_IP_ALLOWED_HOSTS,
+            ) as resp:
+                raw = resp.read(MAX_GEO_RESPONSE_SIZE + 1)
+            if len(raw) > MAX_GEO_RESPONSE_SIZE:
+                continue
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            if not isinstance(data, dict):
+                continue
             ip = str(data.get(ip_key, "")).strip()
             country = str(data.get(country_key, "")).strip()
             city = str(data.get(city_key, "")).strip()
@@ -454,17 +483,20 @@ def fetch_current_ip_info(timeout_s: float = 4.0) -> tuple[str, str]:
     return "—", "—"
 
 
-def probe_current_vpn(count: int = 4) -> CurrentVpnProbe:
-    """Проверить текущую локацию/IP, задержку и jitter до ключевых сервисов через активный VPN."""
+def probe_current_vpn(
+    count: int = 4,
+    allow_geo_lookup: bool = True,
+) -> CurrentVpnProbe:
+    """Проверить текущую локацию/IP (если разрешено), задержку и jitter до ключевых сервисов."""
     targets_result: dict[str, float | None] = {}
     target_jitters: list[float] = []
     with ThreadPoolExecutor(max_workers=len(CURRENT_VPN_TARGETS) + 1) as pool:
-        ip_future = pool.submit(fetch_current_ip_info)
+        ip_future = pool.submit(fetch_current_ip_info, 4.0, allow_geo_lookup) if allow_geo_lookup else None
         ping_futures = {
             pool.submit(tcp_ping_detailed, host, port, count): label
             for label, host, port in CURRENT_VPN_TARGETS
         }
-        location, ip = ip_future.result()
+        location, ip = ip_future.result() if ip_future is not None else ("—", "—")
         for fut in as_completed(ping_futures):
             label = ping_futures[fut]
             try:
