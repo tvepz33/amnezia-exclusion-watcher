@@ -3,70 +3,23 @@
 from __future__ import annotations
 
 import ctypes
-import os
-import sys
-import threading
 import tkinter as tk
-import webbrowser
-from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, Callable
+from tkinter import ttk
+from typing import Callable
 
 import customtkinter as ctk
 
-from amnezia_registry import SplitTunnelHealth
-from i18n import normalize_lang, t
-from ping_tester import (
-    GAMING_PRESET_SERVERS,
-    CurrentVpnProbe,
-    PingResult,
-    PingServer,
-    calc_jitter,
-    format_ping_report,
-    measure_servers_parallel,
-    parse_conf_file,
-    parse_conf_files_in_dir,
-    parse_server_input,
-    probe_current_vpn,
-    single_ping_probe,
-)
-from scanner import (
-    Candidate,
-    find_removed_except_apps,
-    group_candidates_by_app,
-    normalize_win_path,
-    parse_protected_input,
-)
-from themes import (
-    DEFAULT_THEME,
-    SUPPORTED_THEMES,
-    THEME_DISPLAY_NAMES,
-    ThemePalette,
-    get_theme,
-)
-from win_utils import (
-    APP_VERSION,
-    BUILTIN_SCENARIO_KEYS,
-    BUILTIN_SCENARIOS,
-    ActivityEvent,
-    AmneziaStatus,
-    NetworkDiagnostics,
-    RunningApp,
-    UpdateInfo,
-    VPN_APP_PRESETS,
-    Win32DropTarget,
-    extract_exe_paths_from_drop,
-    list_running_apps,
-)
-
+from security_hardening import load_system_dll
+from themes import ThemePalette
 
 
 def _apply_windows_titlebar_theme(win: tk.Misc, pal: ThemePalette) -> None:
     """Применить светлый/тёмный режим и цвет заголовка Windows (DWM)."""
     try:
         win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-        dwmapi = ctypes.windll.dwmapi
+        user32 = load_system_dll("user32.dll")
+        dwmapi = load_system_dll("dwmapi.dll")
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
         dark_val = ctypes.c_int(1 if pal.dwm_dark else 0)
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
             dwmapi.DwmSetWindowAttribute(

@@ -48,6 +48,12 @@ RELEASE_ED25519_PUBLIC_KEY_HEX = (
     "368861ffbcd85e74e1ec1e1f250fd45b4a3657cc411044e13754db7a02d0c7e7"
 )
 
+
+def get_ed25519_public_key_fingerprint(public_key_hex: str = RELEASE_ED25519_PUBLIC_KEY_HEX) -> str:
+    """Вернуть короткий SHA-256 отпечаток встроенного публичного ключа Ed25519."""
+    digest = hashlib.sha256(bytes.fromhex(public_key_hex.strip())).hexdigest().upper()[:16]
+    return "-".join(digest[i : i + 4] for i in range(0, 16, 4))
+
 # ---------------------------------------------------------------------------
 # Чистая реализация Ed25519 по RFC 8032 (без сторонних криптобиблиотек)
 # ---------------------------------------------------------------------------

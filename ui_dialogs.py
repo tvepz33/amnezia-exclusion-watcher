@@ -2,63 +2,33 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
-import sys
 import threading
 import tkinter as tk
-import webbrowser
-from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 import customtkinter as ctk
 
-from amnezia_registry import SplitTunnelHealth
 from i18n import normalize_lang, t
 from ping_tester import (
-    GAMING_PRESET_SERVERS,
     CurrentVpnProbe,
     PingResult,
     PingServer,
-    calc_jitter,
-    format_ping_report,
     measure_servers_parallel,
     parse_conf_file,
     parse_conf_files_in_dir,
     parse_server_input,
     probe_current_vpn,
-    single_ping_probe,
 )
 from scanner import (
     AppRouteStatus,
     Candidate,
-    find_removed_except_apps,
     group_candidates_by_app,
-    normalize_win_path,
     parse_protected_input,
 )
-from themes import (
-    DEFAULT_THEME,
-    SUPPORTED_THEMES,
-    THEME_DISPLAY_NAMES,
-    ThemePalette,
-    get_theme,
-)
-from win_utils import (
-    APP_VERSION,
-    BUILTIN_SCENARIO_KEYS,
-    BUILTIN_SCENARIOS,
-    ActivityEvent,
-    AmneziaStatus,
-    NetworkDiagnostics,
-    RunningApp,
-    UpdateInfo,
-    VPN_APP_PRESETS,
-    Win32DropTarget,
-    extract_exe_paths_from_drop,
-    list_running_apps,
-)
+from themes import DEFAULT_THEME, get_theme
+from win_utils import ActivityEvent, NetworkDiagnostics, RunningApp, list_running_apps
 from ui_helpers import (
     _apply_windows_titlebar_theme,
     _configure_treeview_style,

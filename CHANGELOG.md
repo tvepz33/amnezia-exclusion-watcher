@@ -2,6 +2,14 @@
 
 All notable changes to **AmneziaVPN Exclusion Watcher** are documented in this file.
 
+## [v1.8.0] — 2026-12-22
+### Added
+- **Expanded Game & Launcher Auto-Discovery (`scanner.py`):** added automatic detection for **Ubisoft Connect** (via Registry `Ubisoft\Launcher\Installs`), **Battlestate Games / BSG Launcher (Escape from Tarkov)**, **EA Games**, **Battle.net / Blizzard**, **Wuthering Waves / Kuro Games**, **Gaijin / War Thunder**, and **Minecraft / TLauncher**, plus corresponding app-grouping root markers.
+- **About & Security Card in Settings (`ui_settings.py`, `ui.py`):** displays app version, embedded Ed25519 signing public key fingerprint, active Windows hardening status (`DLL & NTFS ACL Hardening ✓`), and a verified GitHub repository button.
+
+### Changed
+- **Code & Documentation Cleanup:** removed ~350+ unused duplicate imports across all modular UI files (`ui*.py`), switched DWM titlebar calls in `ui_helpers.py` to System32-only DLL loading, and updated both `README.md` and `README.en.md` with full security & privacy documentation.
+
 ## [v1.7.1] — 2026-12-13
 ### Security
 - **Ed25519 Cryptographic Update Verification (`update_security.py`, `scripts/release_sign.py`):** implemented pure-Python RFC 8032 Ed25519 signature verification with an embedded public key, trusted GitHub HTTPS domain & redirect enforcement, strict TLS >= 1.2, 1–150 MB size limits, full PE (`MZ` + `PE\0\0`) validation, interrupted download detection, anti-downgrade check, and automatic `.sig` generation in CI releases.

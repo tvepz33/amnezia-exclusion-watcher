@@ -2,52 +2,24 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
 import sys
 import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import messagebox
 from typing import Any, Callable
 
 import customtkinter as ctk
 
 from amnezia_registry import SplitTunnelHealth
 from i18n import normalize_lang, t
-from ping_tester import (
-    GAMING_PRESET_SERVERS,
-    CurrentVpnProbe,
-    PingResult,
-    PingServer,
-    calc_jitter,
-    format_ping_report,
-    measure_servers_parallel,
-    parse_conf_file,
-    parse_conf_files_in_dir,
-    parse_server_input,
-    probe_current_vpn,
-    single_ping_probe,
-)
-from scanner import (
-    Candidate,
-    find_removed_except_apps,
-    group_candidates_by_app,
-    normalize_win_path,
-    parse_protected_input,
-)
-from themes import (
-    DEFAULT_THEME,
-    SUPPORTED_THEMES,
-    THEME_DISPLAY_NAMES,
-    ThemePalette,
-    get_theme,
-)
-from update_security import is_trusted_github_url
+from ping_tester import CurrentVpnProbe, PingResult, PingServer
+from themes import SUPPORTED_THEMES, THEME_DISPLAY_NAMES, get_theme
+from update_security import get_ed25519_public_key_fingerprint, is_trusted_github_url
 from win_utils import (
     APP_VERSION,
-    BUILTIN_SCENARIO_KEYS,
     BUILTIN_SCENARIOS,
     GITHUB_REPO,
     ActivityEvent,
@@ -55,17 +27,13 @@ from win_utils import (
     NetworkDiagnostics,
     RunningApp,
     UpdateInfo,
-    VPN_APP_PRESETS,
     Win32DropTarget,
     extract_exe_paths_from_drop,
-    list_running_apps,
 )
 from ui_helpers import (
     _apply_windows_titlebar_theme,
     _configure_treeview_style,
     _create_pill_group,
-    _fmt_ms,
-    _latency_tag,
     _style_pill_group,
 )
 from ui_dialogs import (
@@ -876,6 +844,8 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
             self._settings_dirs_title,
             self._settings_ignored_title,
             self._settings_tools_title,
+            self._settings_about_title,
+            self._settings_about_lbl,
             self._settings_interval_unit_lbl,
             self._tools_status_lbl,
         ):
@@ -885,6 +855,7 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
             self._settings_dirs_card,
             self._settings_ignored_card,
             self._settings_tools_card,
+            self._settings_about_card,
         ):
             card.configure(fg_color=pal.card_bg, border_color=pal.border)
 
@@ -949,6 +920,12 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
             fg_color=pal.secondary, hover_color=pal.secondary_hover, text_color=pal.secondary_text
         )
         self._btn_install_update.configure(fg_color=pal.success, hover_color=pal.success_hover)
+        self._btn_open_github.configure(
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            text_color=pal.secondary,
+        )
         self._settings_quit_btn.configure(fg_color=pal.danger, hover_color=pal.danger_hover)
 
     def set_theme(self, theme: str, notify_callback: bool = True) -> None:
@@ -1135,6 +1112,16 @@ class MainAppWindow(HomeTabMixin, BypassTabMixin, VpnTabMixin, PingTabMixin, Set
         self._btn_activity_log.configure(text=t("btn_activity_log", self.lang))
         self._settings_quit_btn.configure(text=t("settings_btn_quit_app", self.lang))
         self._tools_status_lbl.configure(text="")
+        self._settings_about_title.configure(text=t("settings_section_about", self.lang).upper())
+        self._settings_about_lbl.configure(
+            text=t(
+                "settings_about_line",
+                self.lang,
+                version=APP_VERSION,
+                fp=get_ed25519_public_key_fingerprint(),
+            )
+        )
+        self._btn_open_github.configure(text=t("settings_btn_open_github", self.lang))
 
         self.refresh_stats()
         if notify_callback:

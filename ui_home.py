@@ -2,79 +2,17 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-import sys
 import threading
-import tkinter as tk
-import webbrowser
-from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, Callable
+from tkinter import messagebox, simpledialog
+from typing import Callable
 
 import customtkinter as ctk
 
-from amnezia_registry import SplitTunnelHealth
-from i18n import normalize_lang, t
-from ping_tester import (
-    GAMING_PRESET_SERVERS,
-    CurrentVpnProbe,
-    PingResult,
-    PingServer,
-    calc_jitter,
-    format_ping_report,
-    measure_servers_parallel,
-    parse_conf_file,
-    parse_conf_files_in_dir,
-    parse_server_input,
-    probe_current_vpn,
-    single_ping_probe,
-)
-from scanner import (
-    Candidate,
-    find_removed_except_apps,
-    group_candidates_by_app,
-    normalize_win_path,
-    parse_protected_input,
-)
-from themes import (
-    DEFAULT_THEME,
-    SUPPORTED_THEMES,
-    THEME_DISPLAY_NAMES,
-    ThemePalette,
-    get_theme,
-)
-from win_utils import (
-    APP_VERSION,
-    BUILTIN_SCENARIO_KEYS,
-    BUILTIN_SCENARIOS,
-    ActivityEvent,
-    AmneziaStatus,
-    NetworkDiagnostics,
-    RunningApp,
-    UpdateInfo,
-    VPN_APP_PRESETS,
-    Win32DropTarget,
-    extract_exe_paths_from_drop,
-    list_running_apps,
-)
-from ui_helpers import (
-    _apply_windows_titlebar_theme,
-    _configure_treeview_style,
-    _create_pill_group,
-    _fmt_ms,
-    _latency_tag,
-    _style_pill_group,
-)
+from i18n import t
+from win_utils import BUILTIN_SCENARIO_KEYS, BUILTIN_SCENARIOS
 from ui_dialogs import (
-    ask_first_run_setup,
-    ask_user_confirmation,
-    manage_vpn_apps_dialog,
-    pick_running_app_dialog,
-    ping_tester_dialog,
     show_activity_log_dialog,
     show_diagnostics_dialog,
-    show_info,
     show_route_inspector_dialog,
     show_scenario_diff_dialog,
 )

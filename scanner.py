@@ -33,17 +33,24 @@ class CandidateGroup:
 
 _GROUP_ROOT_MARKERS = (
     "\\steamapps\\common\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\gog galaxy\\games\\",
+    "\\hoyoplay\\games\\",
+    "\\battlestate games\\",
+    "\\wuthering waves\\",
+    "\\kuro games\\",
+    "\\ea games\\",
+    "\\blizzard\\",
+    "\\battle.net\\",
     "\\xboxgames\\",
     "\\epic games\\",
-    "\\program files (x86)\\",
-    "\\program files\\",
-    "\\appdata\\local\\programs\\",
     "\\riot games\\",
     "\\vkplay\\",
     "\\games\\lesta\\",
-    "\\gog galaxy\\games\\",
     "\\rockstar games\\",
-    "\\hoyoplay\\games\\",
+    "\\program files (x86)\\",
+    "\\program files\\",
+    "\\appdata\\local\\programs\\",
 )
 
 _HELPER_NAME_RE = re.compile(
@@ -413,8 +420,41 @@ def discover_gog_install_dirs() -> list[str]:
     return dirs
 
 
+def discover_ubisoft_install_dirs() -> list[str]:
+    """Найти папки игр Ubisoft Connect из реестра Windows."""
+    dirs: list[str] = []
+    seen: set[str] = set()
+    reg_paths = (
+        r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs",
+        r"SOFTWARE\Ubisoft\Launcher\Installs",
+    )
+    for reg_path in reg_paths:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_READ) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    try:
+                        with winreg.OpenKey(root_key, sub, 0, winreg.KEY_READ) as game_key:
+                            val, _ = winreg.QueryValueEx(game_key, "InstallDir")
+                            if isinstance(val, str) and val.strip():
+                                norm = normalize_win_path(val.strip())
+                                if os.path.isdir(norm) and norm.lower() not in seen:
+                                    seen.add(norm.lower())
+                                    dirs.append(norm)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return dirs
+
+
 def discover_extra_game_dirs() -> list[str]:
-    """Найти каталоги Xbox, VK Play, Lesta, Wargaming, Rockstar, HoYoPlay и Minecraft-лаунчеров."""
+    """Найти каталоги Xbox, VK Play, Lesta, Wargaming, Rockstar, HoYoPlay, BSG, EA, Blizzard, Kuro и Minecraft."""
     candidates: list[str] = []
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -435,6 +475,15 @@ def discover_extra_game_dirs() -> list[str]:
             "Wargaming",
             "Games",
             "Riot Games",
+            "Battlestate Games",
+            "BsgLauncher",
+            "EA Games",
+            "Battle.net",
+            "Blizzard",
+            "Wuthering Waves",
+            "Kuro Games",
+            "WarThunder",
+            "Gaijin",
         ):
             p = os.path.join(drive_root, rel)
             if os.path.isdir(p):
@@ -444,11 +493,17 @@ def discover_extra_game_dirs() -> list[str]:
         os.path.join(pf, "Rockstar Games"),
         os.path.join(pf, "HoYoPlay"),
         os.path.join(pf86, "HoYoPlay"),
+        os.path.join(pf, "EA Games"),
+        os.path.join(pf86, "Ubisoft", "Ubisoft Game Launcher", "games"),
+        os.path.join(pf, "Battlestate Games"),
+        os.path.join(local_app, "Battlestate Games") if local_app else "",
         os.path.join(local_app, "VKPlay") if local_app else "",
         os.path.join(local_app, "PrismLauncher") if local_app else "",
         os.path.join(roaming, "PrismLauncher") if roaming else "",
         os.path.join(local_app, "ModrinthApp") if local_app else "",
         os.path.join(local_app, "Programs", "Modrinth App") if local_app else "",
+        os.path.join(roaming, ".minecraft") if roaming else "",
+        os.path.join(roaming, ".tlauncher") if roaming else "",
         os.path.join(user_prof, "curseforge", "minecraft") if user_prof else "",
     ):
         if p and os.path.isdir(p):
@@ -477,6 +532,7 @@ def discover_default_watch_dirs() -> list[str]:
 
     candidates.extend(discover_epic_install_dirs())
     candidates.extend(discover_gog_install_dirs())
+    candidates.extend(discover_ubisoft_install_dirs())
     candidates.extend(discover_extra_game_dirs())
 
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -583,6 +639,7 @@ def scan_initial_games_and_launchers(
         target_dirs = [os.path.join(lib, "steamapps", "common") for lib in steam_libs]
         target_dirs.extend(discover_epic_install_dirs())
         target_dirs.extend(discover_gog_install_dirs())
+        target_dirs.extend(discover_ubisoft_install_dirs())
         target_dirs.extend(discover_extra_game_dirs())
 
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")

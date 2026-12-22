@@ -2,80 +2,19 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-import sys
 import threading
 import tkinter as tk
 import webbrowser
-from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, Callable
+from tkinter import filedialog, ttk
 
 import customtkinter as ctk
 
-from amnezia_registry import SplitTunnelHealth
 from i18n import normalize_lang, t
-from ping_tester import (
-    GAMING_PRESET_SERVERS,
-    CurrentVpnProbe,
-    PingResult,
-    PingServer,
-    calc_jitter,
-    format_ping_report,
-    measure_servers_parallel,
-    parse_conf_file,
-    parse_conf_files_in_dir,
-    parse_server_input,
-    probe_current_vpn,
-    single_ping_probe,
-)
-from scanner import (
-    Candidate,
-    find_removed_except_apps,
-    group_candidates_by_app,
-    normalize_win_path,
-    parse_protected_input,
-)
-from themes import (
-    DEFAULT_THEME,
-    SUPPORTED_THEMES,
-    THEME_DISPLAY_NAMES,
-    ThemePalette,
-    get_theme,
-)
-from win_utils import (
-    APP_VERSION,
-    BUILTIN_SCENARIO_KEYS,
-    BUILTIN_SCENARIOS,
-    ActivityEvent,
-    AmneziaStatus,
-    NetworkDiagnostics,
-    RunningApp,
-    UpdateInfo,
-    VPN_APP_PRESETS,
-    Win32DropTarget,
-    extract_exe_paths_from_drop,
-    list_running_apps,
-)
-from ui_helpers import (
-    _apply_windows_titlebar_theme,
-    _configure_treeview_style,
-    _create_pill_group,
-    _fmt_ms,
-    _latency_tag,
-    _style_pill_group,
-)
-from ui_dialogs import (
-    ask_first_run_setup,
-    ask_user_confirmation,
-    manage_vpn_apps_dialog,
-    pick_running_app_dialog,
-    ping_tester_dialog,
-    show_activity_log_dialog,
-    show_diagnostics_dialog,
-    show_info,
-)
+from scanner import normalize_win_path
+from themes import SUPPORTED_THEMES, THEME_DISPLAY_NAMES
+from update_security import is_trusted_github_url
+from win_utils import GITHUB_REPO
+from ui_helpers import _create_pill_group
 
 
 class SettingsTabMixin:
@@ -522,6 +461,40 @@ class SettingsTabMixin:
         )
         self._tools_status_lbl.pack(fill="x", padx=14, pady=(0, 8))
 
+        # Секция 5: О программе и безопасность
+        self._settings_about_title = ctk.CTkLabel(
+            self._settings_scroll, text="", text_color=pal.text_muted, font=("Segoe UI", 11, "bold"), anchor="w"
+        )
+        self._settings_about_title.pack(fill="x", pady=(0, 6))
+
+        self._settings_about_card = ctk.CTkFrame(
+            self._settings_scroll, fg_color=pal.card_bg, border_color=pal.border, border_width=1, corner_radius=12
+        )
+        self._settings_about_card.pack(fill="x", pady=(0, 12))
+
+        about_row = ctk.CTkFrame(self._settings_about_card, fg_color="transparent")
+        about_row.pack(fill="x", padx=12, pady=10)
+
+        self._settings_about_lbl = ctk.CTkLabel(
+            about_row, text="", text_color=pal.text_muted, font=("Segoe UI", 11), anchor="w"
+        )
+        self._settings_about_lbl.pack(side="left", fill="x", expand=True)
+
+        self._btn_open_github = ctk.CTkButton(
+            about_row,
+            text="GitHub",
+            width=84,
+            height=26,
+            fg_color=pal.input_bg,
+            hover_color=pal.card_hover,
+            border_color=pal.border,
+            border_width=1,
+            text_color=pal.secondary,
+            font=("Segoe UI", 11, "bold"),
+            command=self._on_open_github_clicked,
+        )
+        self._btn_open_github.pack(side="right", padx=(8, 0))
+
 
     def _render_watch_dirs(self) -> None:
         self._dirs_tree.delete(*self._dirs_tree.get_children())
@@ -645,6 +618,11 @@ class SettingsTabMixin:
             self._safe_after(_apply)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_open_github_clicked(self) -> None:
+        url = f"https://github.com/{GITHUB_REPO}"
+        if is_trusted_github_url(url, required_repo=GITHUB_REPO):
+            webbrowser.open(url)
 
     def _on_save_settings_clicked(self, show_feedback: bool = True) -> None:
         try:

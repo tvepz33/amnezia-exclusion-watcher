@@ -27,7 +27,7 @@ from update_security import (
     open_trusted_https,
 )
 
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 GITHUB_REPO = "tvepz33/amnezia-exclusion-watcher"
 
 VPN_APP_PRESETS: dict[str, dict[str, list[str]]] = {

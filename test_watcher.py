@@ -94,6 +94,7 @@ from scanner import (
     discover_extra_game_dirs,
     discover_gog_install_dirs,
     discover_steam_libraries,
+    discover_ubisoft_install_dirs,
     find_candidates,
     find_matching_except_apps,
     find_noisy_except_apps,
@@ -1077,7 +1078,8 @@ class TestAmneziaWatcher(unittest.TestCase):
 
             win.refresh_stats()
             win.reload_snapshot()
-            self.assertIn("v1.7", str(win._version_badge.cget("text")))
+            expected_badge = f"v{'.'.join(win_utils.APP_VERSION.split('.')[:2])}"
+            self.assertIn(expected_badge, str(win._version_badge.cget("text")))
             self.assertIn("AmneziaWG", str(win._amnezia_status_lbl.cget("text")))
             self.assertTrue(bool(str(win._amnezia_restart_btn.cget("text")).strip()))
             self.assertEqual(win._scenario_undo_btn.cget("state"), "normal")
@@ -1713,6 +1715,25 @@ class TestAmneziaWatcher(unittest.TestCase):
                 "https://raw.githubusercontent.com/tvepz33/amnezia-exclusion-watcher/main/app.exe"
             )
         )
+
+    def test_v180_expanded_launchers_grouping_and_fingerprint(self) -> None:
+        fp = update_security.get_ed25519_public_key_fingerprint()
+        self.assertRegex(fp, r"^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
+
+        ubisoft_dirs = discover_ubisoft_install_dirs()
+        self.assertIsInstance(ubisoft_dirs, list)
+
+        cands = [
+            Candidate(r"D:\Battlestate Games\EFT\EscapeFromTarkov.exe", "EscapeFromTarkov.exe", "new"),
+            Candidate(r"D:\Battlestate Games\EFT\UnityCrashHandler64.exe", "UnityCrashHandler64.exe", "new"),
+            Candidate(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Tom Clancy's Rainbow Six Siege\RainbowSix.exe", "RainbowSix.exe", "new"),
+            Candidate(r"E:\Wuthering Waves\Wuthering Waves Game\Client-Win64-Shipping.exe", "Client-Win64-Shipping.exe", "new"),
+        ]
+        groups = group_candidates_by_app(cands)
+        group_names = {g.group_name for g in groups}
+        self.assertIn("EFT", group_names)
+        self.assertIn("Tom Clancy's Rainbow Six Siege", group_names)
+        self.assertIn("Wuthering Waves Game", group_names)
 
 
 if __name__ == "__main__":
